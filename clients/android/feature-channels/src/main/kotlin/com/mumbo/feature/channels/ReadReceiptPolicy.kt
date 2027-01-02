@@ -806,6 +806,7 @@ object ReadReceiptPolicy {
     fun mergeChannelMessages(
         existing: List<ChannelChatMessage>,
         incoming: List<ChannelChatMessage>,
+        incomingHasAuthoritativeReactions: Boolean = true,
     ): List<ChannelChatMessage> {
         if (incoming.isEmpty()) return existing
         val result = existing.toMutableList()
@@ -825,6 +826,7 @@ object ReadReceiptPolicy {
                     val resolvedReactions = when {
                         isCandidateDeleted -> emptyList()
                         candidate.reactions.isNotEmpty() -> candidate.reactions
+                        !incomingHasAuthoritativeReactions -> prev.reactions
                         prev.reactions.isNotEmpty() && candidate.editedAt != prev.editedAt -> prev.reactions
                         else -> candidate.reactions
                     }
@@ -847,9 +849,14 @@ object ReadReceiptPolicy {
                         },
                     )
                 } else if (shouldMergeReactionsOnEqualEdit(prev, candidate)) {
+                    val resolvedReactions = if (!incomingHasAuthoritativeReactions && candidate.reactions.isEmpty()) {
+                        prev.reactions
+                    } else {
+                        candidate.reactions
+                    }
                     prev.copy(
                         replyToId = prev.replyToId ?: candidate.replyToId,
-                        reactions = candidate.reactions,
+                        reactions = resolvedReactions,
                     )
                 } else {
                     prev
@@ -892,7 +899,9 @@ object ReadReceiptPolicy {
         val prevDeleted = !prev.deletedAt.isNullOrBlank()
         val candDeleted = !candidate.deletedAt.isNullOrBlank()
         if (candDeleted && !prevDeleted) return true
-        if (prevDeleted && candDeleted) return true
+        if (prevDeleted && candDeleted) {
+            return !candidate.deletedAt.orEmpty().startsWith("pending:")
+        }
         if (prevDeleted && !candDeleted) return false
 
         val prevEdited = prev.editedAt?.trim()?.takeIf { it.isNotEmpty() }

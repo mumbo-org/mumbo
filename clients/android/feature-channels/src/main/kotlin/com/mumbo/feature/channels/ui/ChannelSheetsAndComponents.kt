@@ -2983,6 +2983,11 @@ fun RoomChatPane(
 
     val emojiTargetId = emojiPickerTargetMessageId
     val emojiTargetMsg = emojiTargetId?.let { messagesById[it] }
+    LaunchedEffect(emojiTargetId, emojiTargetMsg?.deletedAt) {
+        if (emojiTargetId != null && (emojiTargetMsg == null || !emojiTargetMsg.deletedAt.isNullOrBlank())) {
+            emojiPickerTargetMessageId = null
+        }
+    }
     if (emojiTargetId != null &&
         emojiTargetMsg != null &&
         emojiTargetMsg.deletedAt.isNullOrBlank() &&

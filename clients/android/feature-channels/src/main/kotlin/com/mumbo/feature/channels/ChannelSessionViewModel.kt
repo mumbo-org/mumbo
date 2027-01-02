@@ -4359,9 +4359,26 @@ class ChannelSessionViewModel(
                 _uiState.update { current ->
                     val existing = current.chatMessagesByChannel[cleanChannelId].orEmpty()
                     val updated = if (existing.any { it.id == confirmed.id }) {
-                        existing.map { msg -> if (msg.id == confirmed.id) confirmed else msg }
+                        existing.map { msg ->
+                            if (msg.id == confirmed.id) {
+                                confirmed.copy(
+                                    replyToId = confirmed.replyToId ?: msg.replyToId,
+                                    reactions = when {
+                                        !confirmed.deletedAt.isNullOrBlank() -> emptyList()
+                                        confirmed.reactions.isNotEmpty() -> confirmed.reactions
+                                        else -> msg.reactions
+                                    },
+                                )
+                            } else {
+                                msg
+                            }
+                        }
                     } else {
-                        ReadReceiptPolicy.mergeChannelMessages(existing, listOf(confirmed))
+                        ReadReceiptPolicy.mergeChannelMessages(
+                            existing = existing,
+                            incoming = listOf(confirmed),
+                            incomingHasAuthoritativeReactions = false,
+                        )
                     }
                     current.copy(
                         chatMessagesByChannel = current.chatMessagesByChannel + (cleanChannelId to updated),
@@ -4489,9 +4506,26 @@ class ChannelSessionViewModel(
                 _uiState.update { current ->
                     val existing = current.directMessagesByPeer[cleanPeer].orEmpty()
                     val updatedThread = if (existing.any { it.id == confirmed.id }) {
-                        existing.map { msg -> if (msg.id == confirmed.id) confirmed else msg }
+                        existing.map { msg ->
+                            if (msg.id == confirmed.id) {
+                                confirmed.copy(
+                                    replyToId = confirmed.replyToId ?: msg.replyToId,
+                                    reactions = when {
+                                        !confirmed.deletedAt.isNullOrBlank() -> emptyList()
+                                        confirmed.reactions.isNotEmpty() -> confirmed.reactions
+                                        else -> msg.reactions
+                                    },
+                                )
+                            } else {
+                                msg
+                            }
+                        }
                     } else {
-                        ReadReceiptPolicy.mergeChannelMessages(existing, listOf(confirmed))
+                        ReadReceiptPolicy.mergeChannelMessages(
+                            existing = existing,
+                            incoming = listOf(confirmed),
+                            incomingHasAuthoritativeReactions = false,
+                        )
                     }
                     val updatedConversations = current.directConversations.map { conv ->
                         if (conv.peerIdentity == cleanPeer && conv.lastMessageId == confirmed.id) {
@@ -6913,7 +6947,11 @@ class ChannelSessionViewModel(
                             (converted.clientMsgId.isNotBlank() &&
                                 (it.clientMsgId == converted.clientMsgId || it.id == converted.clientMsgId))
                     }
-                    val merged = ReadReceiptPolicy.mergeChannelMessages(existing, listOf(converted))
+                    val merged = ReadReceiptPolicy.mergeChannelMessages(
+                        existing = existing,
+                        incoming = listOf(converted),
+                        incomingHasAuthoritativeReactions = false,
+                    )
                     val nextUnread = if (!alreadyPresent && !isFromSelf && !isCurrentlyViewed) {
                         val prevCount = current.unreadCountsByChannel[targetChannelId] ?: 0
                         current.unreadCountsByChannel + (targetChannelId to (prevCount + 1))
@@ -6979,7 +7017,11 @@ class ChannelSessionViewModel(
                                 (it.clientMsgId == converted.clientMsgId || it.id == converted.clientMsgId))
                     }
                     if (!alreadyPresent) return@update current
-                    val merged = ReadReceiptPolicy.mergeChannelMessages(existing, listOf(converted))
+                    val merged = ReadReceiptPolicy.mergeChannelMessages(
+                        existing = existing,
+                        incoming = listOf(converted),
+                        incomingHasAuthoritativeReactions = false,
+                    )
                     current.copy(
                         chatMessagesByChannel = current.chatMessagesByChannel + (targetChannelId to merged),
                     )
@@ -7016,7 +7058,11 @@ class ChannelSessionViewModel(
                                 (it.clientMsgId == converted.clientMsgId || it.id == converted.clientMsgId))
                     }
                     if (!alreadyPresent) return@update current
-                    val merged = ReadReceiptPolicy.mergeChannelMessages(existing, listOf(converted))
+                    val merged = ReadReceiptPolicy.mergeChannelMessages(
+                        existing = existing,
+                        incoming = listOf(converted),
+                        incomingHasAuthoritativeReactions = false,
+                    )
                     val updatedConversations = current.directConversations.map { conv ->
                         if (conv.peerIdentity == peerIdentity && conv.lastMessageId == converted.id) {
                             conv.copy(lastMessagePreview = preview)
@@ -7112,7 +7158,11 @@ class ChannelSessionViewModel(
                             (converted.clientMsgId.isNotBlank() &&
                                 (it.clientMsgId == converted.clientMsgId || it.id == converted.clientMsgId))
                     }
-                    val merged = ReadReceiptPolicy.mergeChannelMessages(existing, listOf(converted))
+                    val merged = ReadReceiptPolicy.mergeChannelMessages(
+                        existing = existing,
+                        incoming = listOf(converted),
+                        incomingHasAuthoritativeReactions = false,
+                    )
                     val shouldIncrementUnread = !alreadyPresent && !isFromSelf && !isCurrentlyViewed && !isIgnoredSender
                     val peerName = if (!isFromSelf && dto.senderDisplayName.isNotBlank()) {
                         dto.senderDisplayName

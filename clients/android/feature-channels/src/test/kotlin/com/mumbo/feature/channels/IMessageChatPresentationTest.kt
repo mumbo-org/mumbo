@@ -1483,12 +1483,46 @@ class IMessageChatPresentationTest {
         )
         assertTrue(mergedCleared[0].reactions.isEmpty())
 
-        // 2. Optimistic tombstone (even if a prior edited message was deleted) is cleanly replaced by authoritative server tombstone.
+        // 2. Non-authoritative broadcast SSE (reactions omitted -> emptyList) MUST preserve existing reactions
+        // on both equal-editedAt replays and unedited message_created replays, while deleted tombstones still clear reactions.
+        val sseEqualEditNoReactions = editedMessage.copy(reactions = emptyList())
+        val mergedNonAuthEqualEdit = ReadReceiptPolicy.mergeChannelMessages(
+            existing = listOf(editedMessage),
+            incoming = listOf(sseEqualEditNoReactions),
+            incomingHasAuthoritativeReactions = false,
+        )
+        assertEquals(editedMessage.reactions, mergedNonAuthEqualEdit[0].reactions)
+
+        val uneditedWithReactions = editedMessage.copy(editedAt = null)
+        val sseUneditedReplayNoReactions = uneditedWithReactions.copy(reactions = emptyList())
+        val mergedNonAuthUnedited = ReadReceiptPolicy.mergeChannelMessages(
+            existing = listOf(uneditedWithReactions),
+            incoming = listOf(sseUneditedReplayNoReactions),
+            incomingHasAuthoritativeReactions = false,
+        )
+        assertEquals(uneditedWithReactions.reactions, mergedNonAuthUnedited[0].reactions)
+
+        val sseDeletedFrame = editedMessage.copy(
+            body = "",
+            editedAt = null,
+            reactions = emptyList(),
+            deletedAt = "2026-12-27T12:02:01.250Z",
+        )
+        val mergedNonAuthDeleted = ReadReceiptPolicy.mergeChannelMessages(
+            existing = listOf(editedMessage),
+            incoming = listOf(sseDeletedFrame),
+            incomingHasAuthoritativeReactions = false,
+        )
+        assertEquals("2026-12-27T12:02:01.250Z", mergedNonAuthDeleted[0].deletedAt)
+        assertTrue(mergedNonAuthDeleted[0].reactions.isEmpty())
+
+        // 3. Optimistic pending tombstone is cleanly replaced by authoritative server tombstone,
+        // and a pending tombstone never overwrites an already-confirmed server tombstone.
         val optimisticTombstone = editedMessage.copy(
             body = "",
             editedAt = null,
             reactions = emptyList(),
-            deletedAt = "2026-12-27T12:02:00Z",
+            deletedAt = "pending:12345",
         )
         val authoritativeTombstone = editedMessage.copy(
             body = "",
@@ -1504,6 +1538,12 @@ class IMessageChatPresentationTest {
         assertEquals("2026-12-27T12:02:01.250Z", mergedTombstone[0].deletedAt)
         assertNull(mergedTombstone[0].editedAt)
         assertTrue(mergedTombstone[0].reactions.isEmpty())
+
+        val pendingAfterAuthoritative = ReadReceiptPolicy.mergeChannelMessages(
+            existing = mergedTombstone,
+            incoming = listOf(optimisticTombstone),
+        )
+        assertEquals("2026-12-27T12:02:01.250Z", pendingAfterAuthoritative[0].deletedAt)
     }
 
     @Test

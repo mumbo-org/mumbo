@@ -197,6 +197,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly Dictionary<string, bool> _joinedReloadWantedByChannel = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _chatHistoryGenerationByChannel =
         new(StringComparer.Ordinal);
+    private readonly Dictionary<(string ScopeKey, string MessageId), long> _reactionMessageRevision = new();
+    private readonly Dictionary<(string ScopeKey, string MessageId, string Emoji), long> _reactionEmojiRevision = new();
+    private readonly Dictionary<(string ScopeKey, string MessageId), int> _reactionInFlightByMessage = new();
     private long _chatSessionEpoch;
     private readonly Dictionary<string, AttachmentResponse> _attachmentMetadataById =
         new(StringComparer.Ordinal);
@@ -7545,6 +7548,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _chatHistoryHasMoreByChannel.Clear();
             _isLoadingChatHistoryByChannel.Clear();
             _chatHistoryGenerationByChannel.Clear();
+            ClearReactionRevisionsUnderLock();
         }
 
         RaiseAuthIdentityPropertiesChanged();
@@ -9662,6 +9666,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _chatHistoryHasMoreByChannel.Clear();
             _isLoadingChatHistoryByChannel.Clear();
             _chatHistoryGenerationByChannel.Clear();
+            ClearReactionRevisionsUnderLock();
             _attachmentMetadataById.Clear();
             _attachmentUploadTargetsById.Clear();
             _activeJoinToken = null;
@@ -9674,6 +9679,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _directPeerReceiptsByPeer.Clear();
             _directUnreadCountsByPeer.Clear();
             _directMessagesByPeer.Clear();
+            ClearReactionRevisionsUnderLock(scopeKeyPrefix: "dm:");
             _directConversations.Clear();
             _directConversationsMutationGeneration++;
             _focusedDirectPeerIdentity = null;
@@ -10314,13 +10320,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                             && _directMessagesByPeer.TryGetValue(resolvedPeer, out List<ChatMessage>? dmList))
                                         {
                                             int idx = dmList.FindIndex(m => string.Equals(m.Id, messageId, StringComparison.Ordinal));
-                                            if (idx >= 0)
+                                            if (idx >= 0 && dmList[idx].DeletedAt is null)
                                             {
                                                 IReadOnlyList<MessageReactionSummary> next =
                                                     MessageReactionPolicy.ApplyServerReactionUpdate(dmList[idx].Reactions, reactionPayload, local);
                                                 if (!MessageReactionPolicy.AreEqual(dmList[idx].Reactions, next))
                                                 {
                                                     dmList[idx] = dmList[idx] with { Reactions = next.Count > 0 ? next : null };
+                                                    (string ScopeKey, string MessageId) dmMsgKey = ($"dm:{resolvedPeer}", messageId);
+                                                    _reactionMessageRevision[dmMsgKey] = _reactionMessageRevision.GetValueOrDefault(dmMsgKey) + 1;
                                                     _chatMessagesRevision++;
                                                     _eventSequenceApplied++;
                                                     changed = true;
@@ -10338,13 +10346,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                                         && _chatMessagesByChannel.TryGetValue(targetChannelId, out List<ChatMessage>? chList))
                                     {
                                         int idx = chList.FindIndex(m => string.Equals(m.Id, messageId, StringComparison.Ordinal));
-                                        if (idx >= 0)
+                                        if (idx >= 0 && chList[idx].DeletedAt is null)
                                         {
                                             IReadOnlyList<MessageReactionSummary> next =
                                                 MessageReactionPolicy.ApplyServerReactionUpdate(chList[idx].Reactions, reactionPayload, localId);
                                             if (!MessageReactionPolicy.AreEqual(chList[idx].Reactions, next))
                                             {
                                                 chList[idx] = chList[idx] with { Reactions = next.Count > 0 ? next : null };
+                                                (string ScopeKey, string MessageId) chMsgKey = ($"ch:{targetChannelId}", messageId);
+                                                _reactionMessageRevision[chMsgKey] = _reactionMessageRevision.GetValueOrDefault(chMsgKey) + 1;
                                                 _chatMessagesRevision++;
                                                 _eventSequenceApplied++;
                                                 changed = true;
@@ -10627,6 +10637,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 _isLoadingChatHistoryByChannel.Remove(channelId);
                 _chatHistoryGenerationByChannel.TryGetValue(channelId, out long gen);
                 _chatHistoryGenerationByChannel[channelId] = gen + 1;
+                ClearReactionRevisionsUnderLock(exactScopeKey: $"ch:{channelId}");
             }
 
             ApplyChannels(next);
@@ -11126,6 +11137,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _directPeerReceiptsByPeer.Clear();
             _directUnreadCountsByPeer.Clear();
             _directMessagesByPeer.Clear();
+            ClearReactionRevisionsUnderLock(scopeKeyPrefix: "dm:");
             _directConversations.Clear();
             _directConversationsMutationGeneration++;
             if (clearFocusedDirectPeer)
@@ -11995,6 +12007,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _chatHistoryHasMoreByChannel.Clear();
             _isLoadingChatHistoryByChannel.Clear();
             _chatHistoryGenerationByChannel.Clear();
+            ClearReactionRevisionsUnderLock();
         }
     }
 
@@ -12240,7 +12253,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             return existing with
             {
                 ClientMsgId = string.IsNullOrWhiteSpace(existing.ClientMsgId) ? incoming.ClientMsgId : existing.ClientMsgId,
-                AttachmentIds = existing.AttachmentIds is { Count: > 0 } ? existing.AttachmentIds : incoming.AttachmentIds,
+                AttachmentIds = existing.DeletedAt is not null
+                    ? null
+                    : (existing.AttachmentIds is { Count: > 0 } ? existing.AttachmentIds : incoming.AttachmentIds),
             };
         }
 
@@ -12257,6 +12272,24 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 EditedAt = null,
                 Reactions = null,
                 ReplyToId = incoming.ReplyToId ?? existing.ReplyToId,
+            };
+        }
+
+        if (existing.DeletedAt is not null)
+        {
+            // Never let a stale pagination/edit frame resurrect a deleted tombstone.
+            // (Failed optimistic deletes bypass MergeChatMessage via Restore*SnapshotUnderLock.)
+            return existing with
+            {
+                ClientMsgId = !string.IsNullOrWhiteSpace(existing.ClientMsgId) ? existing.ClientMsgId : incoming.ClientMsgId,
+                Seq = existingHasSeq ? existing.Seq : incoming.Seq,
+                Body = string.Empty,
+                AttachmentIds = null,
+                MentionIdentities = null,
+                MentionAll = false,
+                EditedAt = null,
+                Reactions = null,
+                ReplyToId = existing.ReplyToId ?? incoming.ReplyToId,
             };
         }
 
@@ -13012,6 +13045,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _directPeerReceiptsByPeer.Clear();
             _directUnreadCountsByPeer.Clear();
             _directMessagesByPeer.Clear();
+            ClearReactionRevisionsUnderLock(scopeKeyPrefix: "dm:");
             _directConversations.Clear();
             _directConversationsMutationGeneration++;
             if (clearFocusedDirectPeer)
@@ -16087,7 +16121,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     /// <summary>
     /// Optimistically toggles an emoji reaction on a channel message (<c>PUT</c>/<c>DELETE .../reactions/{emoji}</c>),
-    /// reconciling with the authoritative response and rolling back cleanly on failure.
+    /// reconciling with the authoritative response and rolling back cleanly on failure without racing concurrent toggles or SSE updates.
     /// </summary>
     public async Task<bool> ToggleChannelMessageReactionAsync(
         string channelId,
@@ -16104,11 +16138,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         string trimmedChannelId = channelId.Trim();
         string trimmedMessageId = messageId.Trim();
+        string scopeKey = $"ch:{trimmedChannelId}";
+        (string ScopeKey, string MessageId) msgKey = (scopeKey, trimmedMessageId);
+        (string ScopeKey, string MessageId, string Emoji) emojiKey = (scopeKey, trimmedMessageId, normalizedEmoji);
         SessionScopeSnapshot scope;
         long expectedEpoch;
         long expectedChannelGeneration;
-        ChatMessage previousSnapshot;
-        ChatMessage optimisticSnapshot;
+        long myMsgRev;
+        long myEmojiRev;
         bool isAdd;
         SynchronizationContext? uiContext = SynchronizationContext.Current;
 
@@ -16131,14 +16168,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return false;
             }
 
-            previousSnapshot = list[idx];
-            if (!MessagePermissionsPolicy.CanReactOrReply(previousSnapshot))
+            ChatMessage current = list[idx];
+            if (!MessagePermissionsPolicy.CanReactOrReply(current))
             {
                 return false;
             }
 
             (IReadOnlyList<MessageReactionSummary> nextReactions, bool add, bool limitExceeded) =
-                MessageReactionPolicy.ApplyOptimisticToggle(previousSnapshot.Reactions, normalizedEmoji);
+                MessageReactionPolicy.ApplyOptimisticToggle(current.Reactions, normalizedEmoji);
             if (limitExceeded)
             {
                 PushToast("Reaction limit reached", $"Messages can have at most {MessageReactionPolicy.MaxDistinctEmojis} distinct reactions.", ToastSeverity.Warning);
@@ -16149,8 +16186,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             expectedEpoch = _chatSessionEpoch;
             _chatHistoryGenerationByChannel.TryGetValue(trimmedChannelId, out expectedChannelGeneration);
             scope = CaptureSessionScopeUnderLock(_activeJoinToken);
-            optimisticSnapshot = previousSnapshot with { Reactions = nextReactions.Count > 0 ? nextReactions : null };
-            list[idx] = optimisticSnapshot;
+            myMsgRev = _reactionMessageRevision.GetValueOrDefault(msgKey) + 1;
+            _reactionMessageRevision[msgKey] = myMsgRev;
+            myEmojiRev = _reactionEmojiRevision.GetValueOrDefault(emojiKey) + 1;
+            _reactionEmojiRevision[emojiKey] = myEmojiRev;
+            _reactionInFlightByMessage[msgKey] = _reactionInFlightByMessage.GetValueOrDefault(msgKey) + 1;
+
+            list[idx] = current with { Reactions = nextReactions.Count > 0 ? nextReactions : null };
             _chatMessagesRevision++;
         }
 
@@ -16169,17 +16211,41 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 accepted = IsChatSessionCurrentUnderLock(
                         trimmedChannelId, expectedEpoch, expectedChannelGeneration, scope.Client!)
                     && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
-                if (accepted && _chatMessagesByChannel.TryGetValue(trimmedChannelId, out List<ChatMessage>? list))
+                if (accepted)
                 {
-                    int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
-                    if (idx >= 0)
+                    int remainingInFlight = DecrementReactionInFlightUnderLock(msgKey);
+                    if (_chatMessagesByChannel.TryGetValue(trimmedChannelId, out List<ChatMessage>? list))
                     {
-                        IReadOnlyList<MessageReactionSummary>? serverReactions = response.Reactions is { Count: > 0 } ? response.Reactions : null;
-                        if (!MessageReactionPolicy.AreEqual(list[idx].Reactions, serverReactions))
+                        int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
+                        if (idx >= 0 && list[idx].DeletedAt is null)
                         {
-                            list[idx] = list[idx] with { Reactions = serverReactions };
-                            _chatMessagesRevision++;
-                            changed = true;
+                            long currentMsgRev = _reactionMessageRevision.GetValueOrDefault(msgKey);
+                            long currentEmojiRev = _reactionEmojiRevision.GetValueOrDefault(emojiKey);
+                            IReadOnlyList<MessageReactionSummary>? nextReactions;
+                            if (currentMsgRev == myMsgRev && remainingInFlight == 0)
+                            {
+                                nextReactions = response.Reactions is { Count: > 0 } ? response.Reactions : null;
+                            }
+                            else if (currentEmojiRev == myEmojiRev)
+                            {
+                                IReadOnlyList<MessageReactionSummary> partial =
+                                    MessageReactionPolicy.ReconcileSingleEmojiFromServerResponse(
+                                        list[idx].Reactions,
+                                        response.Reactions,
+                                        normalizedEmoji);
+                                nextReactions = partial.Count > 0 ? partial : null;
+                            }
+                            else
+                            {
+                                nextReactions = list[idx].Reactions;
+                            }
+
+                            if (!MessageReactionPolicy.AreEqual(list[idx].Reactions, nextReactions))
+                            {
+                                list[idx] = list[idx] with { Reactions = nextReactions };
+                                _chatMessagesRevision++;
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -16203,7 +16269,28 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
                 if (isCurrent)
                 {
-                    rolledBack = RestoreChatMessageSnapshotUnderLock(trimmedChannelId, optimisticSnapshot, previousSnapshot);
+                    _ = DecrementReactionInFlightUnderLock(msgKey);
+                    if (_chatMessagesByChannel.TryGetValue(trimmedChannelId, out List<ChatMessage>? list))
+                    {
+                        int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
+                        if (idx >= 0
+                            && list[idx].DeletedAt is null
+                            && _reactionEmojiRevision.GetValueOrDefault(emojiKey) == myEmojiRev)
+                        {
+                            IReadOnlyList<MessageReactionSummary> reverted =
+                                MessageReactionPolicy.RevertOptimisticToggle(
+                                    list[idx].Reactions,
+                                    normalizedEmoji,
+                                    wasAdd: isAdd);
+                            IReadOnlyList<MessageReactionSummary>? nextReactions = reverted.Count > 0 ? reverted : null;
+                            if (!MessageReactionPolicy.AreEqual(list[idx].Reactions, nextReactions))
+                            {
+                                list[idx] = list[idx] with { Reactions = nextReactions };
+                                _chatMessagesRevision++;
+                                rolledBack = true;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -16223,7 +16310,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     /// <summary>
     /// Optimistically toggles an emoji reaction on a 1:1 direct message (<c>PUT</c>/<c>DELETE .../reactions/{emoji}</c>),
-    /// reconciling with the authoritative response and rolling back cleanly on failure.
+    /// reconciling with the authoritative response and rolling back cleanly on failure without racing concurrent toggles or SSE updates.
     /// </summary>
     public async Task<bool> ToggleDirectMessageReactionAsync(
         string peerIdentity,
@@ -16240,10 +16327,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         string trimmedPeer = peerIdentity.Trim();
         string trimmedMessageId = messageId.Trim();
+        string scopeKey = $"dm:{trimmedPeer}";
+        (string ScopeKey, string MessageId) msgKey = (scopeKey, trimmedMessageId);
+        (string ScopeKey, string MessageId, string Emoji) emojiKey = (scopeKey, trimmedMessageId, normalizedEmoji);
         SessionScopeSnapshot scope;
         long expectedEpoch;
-        ChatMessage previousSnapshot;
-        ChatMessage optimisticSnapshot;
+        long myMsgRev;
+        long myEmojiRev;
         bool isAdd;
         SynchronizationContext? uiContext = SynchronizationContext.Current;
 
@@ -16266,14 +16356,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 return false;
             }
 
-            previousSnapshot = list[idx];
-            if (!MessagePermissionsPolicy.CanReactOrReply(previousSnapshot))
+            ChatMessage current = list[idx];
+            if (!MessagePermissionsPolicy.CanReactOrReply(current))
             {
                 return false;
             }
 
             (IReadOnlyList<MessageReactionSummary> nextReactions, bool add, bool limitExceeded) =
-                MessageReactionPolicy.ApplyOptimisticToggle(previousSnapshot.Reactions, normalizedEmoji);
+                MessageReactionPolicy.ApplyOptimisticToggle(current.Reactions, normalizedEmoji);
             if (limitExceeded)
             {
                 PushToast("Reaction limit reached", $"Messages can have at most {MessageReactionPolicy.MaxDistinctEmojis} distinct reactions.", ToastSeverity.Warning);
@@ -16283,8 +16373,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             isAdd = add;
             expectedEpoch = _chatSessionEpoch;
             scope = CaptureSessionScopeUnderLock(_activeJoinToken);
-            optimisticSnapshot = previousSnapshot with { Reactions = nextReactions.Count > 0 ? nextReactions : null };
-            list[idx] = optimisticSnapshot;
+            myMsgRev = _reactionMessageRevision.GetValueOrDefault(msgKey) + 1;
+            _reactionMessageRevision[msgKey] = myMsgRev;
+            myEmojiRev = _reactionEmojiRevision.GetValueOrDefault(emojiKey) + 1;
+            _reactionEmojiRevision[emojiKey] = myEmojiRev;
+            _reactionInFlightByMessage[msgKey] = _reactionInFlightByMessage.GetValueOrDefault(msgKey) + 1;
+
+            list[idx] = current with { Reactions = nextReactions.Count > 0 ? nextReactions : null };
             _chatMessagesRevision++;
         }
 
@@ -16302,17 +16397,41 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             {
                 accepted = _chatSessionEpoch == expectedEpoch
                     && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
-                if (accepted && _directMessagesByPeer.TryGetValue(trimmedPeer, out List<ChatMessage>? list))
+                if (accepted)
                 {
-                    int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
-                    if (idx >= 0)
+                    int remainingInFlight = DecrementReactionInFlightUnderLock(msgKey);
+                    if (_directMessagesByPeer.TryGetValue(trimmedPeer, out List<ChatMessage>? list))
                     {
-                        IReadOnlyList<MessageReactionSummary>? serverReactions = response.Reactions is { Count: > 0 } ? response.Reactions : null;
-                        if (!MessageReactionPolicy.AreEqual(list[idx].Reactions, serverReactions))
+                        int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
+                        if (idx >= 0 && list[idx].DeletedAt is null)
                         {
-                            list[idx] = list[idx] with { Reactions = serverReactions };
-                            _chatMessagesRevision++;
-                            changed = true;
+                            long currentMsgRev = _reactionMessageRevision.GetValueOrDefault(msgKey);
+                            long currentEmojiRev = _reactionEmojiRevision.GetValueOrDefault(emojiKey);
+                            IReadOnlyList<MessageReactionSummary>? nextReactions;
+                            if (currentMsgRev == myMsgRev && remainingInFlight == 0)
+                            {
+                                nextReactions = response.Reactions is { Count: > 0 } ? response.Reactions : null;
+                            }
+                            else if (currentEmojiRev == myEmojiRev)
+                            {
+                                IReadOnlyList<MessageReactionSummary> partial =
+                                    MessageReactionPolicy.ReconcileSingleEmojiFromServerResponse(
+                                        list[idx].Reactions,
+                                        response.Reactions,
+                                        normalizedEmoji);
+                                nextReactions = partial.Count > 0 ? partial : null;
+                            }
+                            else
+                            {
+                                nextReactions = list[idx].Reactions;
+                            }
+
+                            if (!MessageReactionPolicy.AreEqual(list[idx].Reactions, nextReactions))
+                            {
+                                list[idx] = list[idx] with { Reactions = nextReactions };
+                                _chatMessagesRevision++;
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -16335,7 +16454,28 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
                 if (isCurrent)
                 {
-                    rolledBack = RestoreDirectMessageSnapshotUnderLock(trimmedPeer, optimisticSnapshot, previousSnapshot);
+                    _ = DecrementReactionInFlightUnderLock(msgKey);
+                    if (_directMessagesByPeer.TryGetValue(trimmedPeer, out List<ChatMessage>? list))
+                    {
+                        int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
+                        if (idx >= 0
+                            && list[idx].DeletedAt is null
+                            && _reactionEmojiRevision.GetValueOrDefault(emojiKey) == myEmojiRev)
+                        {
+                            IReadOnlyList<MessageReactionSummary> reverted =
+                                MessageReactionPolicy.RevertOptimisticToggle(
+                                    list[idx].Reactions,
+                                    normalizedEmoji,
+                                    wasAdd: isAdd);
+                            IReadOnlyList<MessageReactionSummary>? nextReactions = reverted.Count > 0 ? reverted : null;
+                            if (!MessageReactionPolicy.AreEqual(list[idx].Reactions, nextReactions))
+                            {
+                                list[idx] = list[idx] with { Reactions = nextReactions };
+                                _chatMessagesRevision++;
+                                rolledBack = true;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -16350,6 +16490,58 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             return false;
+        }
+    }
+
+    private int DecrementReactionInFlightUnderLock((string ScopeKey, string MessageId) msgKey)
+    {
+        if (!_reactionInFlightByMessage.TryGetValue(msgKey, out int current) || current <= 1)
+        {
+            _reactionInFlightByMessage.Remove(msgKey);
+            return 0;
+        }
+
+        int next = current - 1;
+        _reactionInFlightByMessage[msgKey] = next;
+        return next;
+    }
+
+    private void ClearReactionRevisionsUnderLock(string? exactScopeKey = null, string? scopeKeyPrefix = null)
+    {
+        if (exactScopeKey is null && scopeKeyPrefix is null)
+        {
+            _reactionMessageRevision.Clear();
+            _reactionEmojiRevision.Clear();
+            _reactionInFlightByMessage.Clear();
+            return;
+        }
+
+        bool Matches(string scopeKey) =>
+            (exactScopeKey is not null && string.Equals(scopeKey, exactScopeKey, StringComparison.Ordinal))
+            || (scopeKeyPrefix is not null && scopeKey.StartsWith(scopeKeyPrefix, StringComparison.Ordinal));
+
+        if (_reactionMessageRevision.Count > 0)
+        {
+            foreach (var key in _reactionMessageRevision.Keys.Where(k => Matches(k.ScopeKey)).ToList())
+            {
+                _reactionMessageRevision.Remove(key);
+            }
+        }
+
+        if (_reactionEmojiRevision.Count > 0)
+        {
+            foreach (var key in _reactionEmojiRevision.Keys.Where(k => Matches(k.ScopeKey)).ToList())
+            {
+                _reactionEmojiRevision.Remove(key);
+            }
+        }
+
+        if (_reactionInFlightByMessage.Count > 0)
+        {
+            foreach (var key in _reactionInFlightByMessage.Keys.Where(k => Matches(k.ScopeKey)).ToList())
+            {
+                _reactionInFlightByMessage.Remove(key);
+            }
         }
     }
 

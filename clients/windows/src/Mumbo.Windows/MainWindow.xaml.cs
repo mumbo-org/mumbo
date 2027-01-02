@@ -1154,6 +1154,8 @@ public sealed partial class MainWindow : Window
         MessagesPane.SetWindowActive(isWindowActive);
         ChannelTreePane.SetAnimationsEnabled(animationsEnabled);
         ChannelTreePane.SetWindowActive(isWindowActive);
+        _audioMixerWindow?.View.SetAnimationsEnabled(animationsEnabled);
+        _preferencesWindow?.View.SetAnimationsEnabled(animationsEnabled);
     }
 
     private static void ApplyChromeAmbientShadow(Border chrome, bool enabled, float elevationZ)
@@ -5075,6 +5077,7 @@ public sealed partial class MainWindow : Window
 
         var window = new PreferencesWindow(initialTab);
         PreferencesView view = window.View;
+        view.SetAnimationsEnabled(GetAnimationsEnabled());
 
         view.SetVersionInfo(_appVersionDisplay, _coreVersionDisplay);
         view.SetUpdatePreferences(_updateService.Preferences);
@@ -6170,6 +6173,7 @@ public sealed partial class MainWindow : Window
 
         var window = new AudioMixerWindow();
         AudioMixerView view = window.View;
+        view.SetAnimationsEnabled(GetAnimationsEnabled());
         view.ShowsBackButton = false;
         view.SetAudioPluginRackState(_audioRackState);
         view.SetAudioMixContext(

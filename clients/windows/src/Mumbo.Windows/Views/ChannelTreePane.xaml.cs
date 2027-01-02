@@ -1743,10 +1743,16 @@ public sealed partial class ChannelTreePane : UserControl
                     && _rowCacheByKey.TryGetValue($"C:{child.Channel.Id}", out CachedTreeRow? childRow)
                     && childRow.Element is FrameworkElement childFe)
                 {
+                    bool childCollapsed = !isFiltering && _collapsedChannelIds.Contains(child.Channel.Id);
+                    double childTargetOpacity = ChannelRowPresentation
+                        .Resolve(child.PresentationKind, childCollapsed)
+                        .GetEffectiveOpacity();
                     UiMotionHelper.PlayCrossfade(
                         childFe,
                         _animationsEnabled,
                         UiMotionTokenKind.StateCrossfade,
+                        fromOpacity: 0.0,
+                        toOpacity: childTargetOpacity,
                         fromOffsetY: -4.0);
                 }
             }

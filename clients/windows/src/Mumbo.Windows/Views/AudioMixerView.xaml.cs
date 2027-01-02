@@ -108,6 +108,8 @@ public sealed partial class AudioMixerView : UserControl
     private readonly Dictionary<string, SidebarRowVisual> _sidebarVisuals = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (AudioMixBadgeKind Kind, bool IsPending)> _lastRouteBadgeStates =
         new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (AudioMixBadgeKind Kind, bool IsPending)> _lastDetailRouteBadgeStates =
+        new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _lastPluginCounts = new(StringComparer.Ordinal);
     private bool _animationsEnabled = ReadOsAnimationsEnabled();
     private TrackStripVisual? _splitDetailVisual;
@@ -2249,7 +2251,14 @@ public sealed partial class AudioMixerView : UserControl
             ActualTheme,
             isPending: controlState.IsBadgePending,
             isOnAccentBackground: false);
-        AudioMixBadgeFactory.AnimateRouteTransition(routeBadge, _animationsEnabled);
+        var detailRouteState = (controlState.BadgeKind, controlState.IsBadgePending);
+        if (_lastDetailRouteBadgeStates.TryGetValue(state.TrackKey, out var prevDetailRoute)
+            && prevDetailRoute != detailRouteState)
+        {
+            AudioMixBadgeFactory.AnimateRouteTransition(routeBadge, _animationsEnabled);
+        }
+
+        _lastDetailRouteBadgeStates[state.TrackKey] = detailRouteState;
 
         Grid.SetColumn(userIcon, 0);
         Grid.SetColumn(titleStack, 1);

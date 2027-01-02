@@ -221,6 +221,10 @@ public sealed partial class PreferencesView : UserControl
         _isUpdatingControls = false;
     }
 
+    /// <summary>Updates OS animation preference (<c>UISettings.AnimationsEnabled</c>).</summary>
+    public void SetAnimationsEnabled(bool animationsEnabled) =>
+        _animationsEnabled = animationsEnabled;
+
     /// <summary>
     /// Optional async callback wired by the host window to enumerate audio devices off the UI thread.
     /// When set, clicking Refresh Devices awaits this delegate, shows a loading ring, updates both

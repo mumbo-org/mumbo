@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Http;
+using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
@@ -468,5 +472,581 @@ public sealed class Issue1060UiMotionAndChatPolishTests
         EffectivePermissions? perms = JsonSerializer.Deserialize<EffectivePermissions>(permJson);
         Assert.NotNull(perms);
         Assert.True(perms!.ManageMessages);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Programmatic No-Animation Scroll-to-Bottom Settle Guard (PR #1069)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void TimelineScrollPolicy_ShouldWaitForProgrammaticScrollSettle_GuardsAsyncNoAnimJump()
+    {
+        // When ScrollViewer.ChangeView(..., disableAnimation: true) has started asynchronously
+        // on a long timeline, VerticalOffset is still stale on the same tick (> 24 DIP from bottom).
+        // The guard MUST stay active so UpdateJumpToLatestVisual does not flash JumpToLatestHost.
+        Assert.True(TimelineScrollPolicy.ShouldWaitForProgrammaticScrollSettle(
+            scrollStarted: true,
+            distanceFromBottomAfterChangeView: 800.0));
+        Assert.True(TimelineScrollPolicy.ShouldWaitForProgrammaticScrollSettle(
+            scrollStarted: true,
+            distanceFromBottomAfterChangeView: TimelineScrollPolicy.HideDistanceThreshold + 1.0));
+
+        TimelineScrollBottomState whileWaiting = TimelineScrollPolicy.EvaluateScrollBottom(
+            distanceFromBottom: 800.0,
+            messageCount: 60,
+            currentlyShowingButton: false,
+            contentFitsInViewport: false,
+            isProgrammaticJumpToBottom: true);
+        Assert.False(whileWaiting.ShowsJumpToBottom);
+        Assert.True(whileWaiting.IsLockedToBottom);
+
+        // Once settled within bottom threshold (or ChangeView did not start / non-finite), no wait needed.
+        Assert.False(TimelineScrollPolicy.ShouldWaitForProgrammaticScrollSettle(
+            scrollStarted: true,
+            distanceFromBottomAfterChangeView: TimelineScrollPolicy.HideDistanceThreshold));
+        Assert.False(TimelineScrollPolicy.ShouldWaitForProgrammaticScrollSettle(
+            scrollStarted: true,
+            distanceFromBottomAfterChangeView: 0.0));
+        Assert.False(TimelineScrollPolicy.ShouldWaitForProgrammaticScrollSettle(
+            scrollStarted: false,
+            distanceFromBottomAfterChangeView: 800.0));
+        Assert.False(TimelineScrollPolicy.ShouldWaitForProgrammaticScrollSettle(
+            scrollStarted: true,
+            distanceFromBottomAfterChangeView: double.NaN));
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. SessionStore Reaction Concurrency, Targeted Rollback & Tombstone Guards
+    // -------------------------------------------------------------------------
+
+    private sealed class StubHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) =>
+            handler(request, cancellationToken);
+    }
+
+    private sealed class FakeVoiceTransport : IVoiceTransport
+    {
+        public VoiceConnectionState ConnectionState { get; set; } = VoiceConnectionState.Disconnected;
+        public string? ActiveChannelId { get; set; }
+        public string? ActiveRoomName { get; set; }
+        public bool IsMuted { get; set; }
+        public bool IsDeafened { get; set; }
+        public bool IsTransmitting { get; set; }
+        public IReadOnlyList<ParticipantState> Participants { get; set; } = [];
+
+        public event EventHandler? StateChanged
+        {
+            add { }
+            remove { }
+        }
+
+        public Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task DisconnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SetDeafenedAsync(bool deafened, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    private static MumboSessionStore CreateConfiguredStore(
+        MumboApiClient apiClient,
+        string localIdentity = "alice",
+        string joinToken = "join-jwt-test")
+    {
+        var store = new MumboSessionStore(new FakeVoiceTransport());
+        SetPrivateField(store, "_apiClient", apiClient);
+        SetPrivateField(store, "_activeJoinToken", joinToken);
+        SetPrivateField(store, "_activeJoinTokenChannelId", "ch-1");
+        SetPrivateField(store, "_activeBookmark", new ServerBookmark("srv-1", "Test", "http://127.0.0.1:8080", localIdentity, localIdentity));
+        return store;
+    }
+
+    private static void SetPrivateField(object target, string fieldName, object? value)
+    {
+        FieldInfo field = target.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new MissingFieldException(target.GetType().Name, fieldName);
+        field.SetValue(target, value);
+    }
+
+    private static HttpResponseMessage JsonResponse(object payload, HttpStatusCode status = HttpStatusCode.OK) =>
+        new(status)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json"),
+        };
+
+    private static MessageDto MakeMessageDto(
+        string id = "msg-1",
+        long seq = 10,
+        string scope = "channel",
+        string? channelId = "ch-1",
+        string sender = "alice",
+        string? recipient = null,
+        string body = "hello",
+        string createdAt = "2027-01-02T12:00:00Z",
+        string? editedAt = null,
+        string? deletedAt = null,
+        IReadOnlyList<string>? attachmentIds = null,
+        IReadOnlyList<MessageReactionSummary>? reactions = null,
+        string? replyToId = null) =>
+        new(
+            Id: id,
+            Seq: seq,
+            ClientMsgId: $"client-{id}",
+            Scope: scope,
+            SenderIdentity: sender,
+            Body: body,
+            Format: "plain",
+            CreatedAt: createdAt,
+            ChannelId: channelId,
+            SenderDisplayName: sender,
+            RecipientIdentity: recipient,
+            AttachmentIds: attachmentIds,
+            EditedAt: editedAt,
+            DeletedAt: deletedAt,
+            ReplyToId: replyToId,
+            Reactions: reactions);
+
+    [Fact]
+    public async Task ToggleChannelMessageReactionAsync_OutOfOrderSameEmoji_StaleAddDoesNotOverwriteLaterRemove()
+    {
+        var addTcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var removeTcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new StubHttpHandler((req, _) =>
+            req.Method == HttpMethod.Put ? addTcs.Task : removeTcs.Task);
+        var client = new MumboApiClient("http://127.0.0.1:8080", new HttpClient(handler));
+        using var store = CreateConfiguredStore(client);
+
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "message_created",
+            Id: 10,
+            ChannelId: "ch-1",
+            Message: MakeMessageDto(id: "m1", seq: 10, body: "hi"),
+            HasWireEventId: true), uiContext: null, CancellationToken.None);
+
+        // Fire PUT 👍 then immediately DELETE 👍 before PUT completes.
+        Task<bool> addTask = store.ToggleChannelMessageReactionAsync("ch-1", "m1", "👍");
+        Task<bool> removeTask = store.ToggleChannelMessageReactionAsync("ch-1", "m1", "👍");
+
+        // DELETE returns first, then stale PUT returns late with [👍:1].
+        removeTcs.SetResult(JsonResponse(new
+        {
+            message_id = "m1",
+            scope = "channel",
+            channel_id = "ch-1",
+            emoji = "👍",
+            count = 0,
+            reacted_by_me = false,
+            reactions = Array.Empty<object>(),
+        }));
+        Assert.True(await removeTask);
+
+        addTcs.SetResult(JsonResponse(new
+        {
+            message_id = "m1",
+            scope = "channel",
+            channel_id = "ch-1",
+            emoji = "👍",
+            count = 1,
+            reacted_by_me = true,
+            reactions = new[] { new { emoji = "👍", count = 1, reacted_by_me = true } },
+        }));
+        Assert.True(await addTask);
+
+        ChatMessage finalMsg = store.GetChatMessages("ch-1").Single();
+        Assert.Null(finalMsg.Reactions);
+    }
+
+    [Fact]
+    public async Task ToggleChannelMessageReactionAsync_ConcurrentDifferentEmojis_OutOfOrderResponsesPreserveBoth()
+    {
+        var thumbsTcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var heartTcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new StubHttpHandler((req, _) =>
+        {
+            string uri = req.RequestUri?.AbsoluteUri ?? string.Empty;
+            return uri.Contains(Uri.EscapeDataString("👍"), StringComparison.OrdinalIgnoreCase)
+                ? thumbsTcs.Task
+                : heartTcs.Task;
+        });
+        var client = new MumboApiClient("http://127.0.0.1:8080", new HttpClient(handler));
+        using var store = CreateConfiguredStore(client);
+
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "message_created",
+            Id: 10,
+            ChannelId: "ch-1",
+            Message: MakeMessageDto(id: "m1", seq: 10, body: "hi"),
+            HasWireEventId: true), uiContext: null, CancellationToken.None);
+
+        Task<bool> thumbsTask = store.ToggleChannelMessageReactionAsync("ch-1", "m1", "👍");
+        Task<bool> heartTask = store.ToggleChannelMessageReactionAsync("ch-1", "m1", "❤️");
+
+        // ❤️ completes first without knowing about 👍 yet -> optimistic 👍 must stay intact.
+        heartTcs.SetResult(JsonResponse(new
+        {
+            message_id = "m1",
+            scope = "channel",
+            channel_id = "ch-1",
+            emoji = "❤️",
+            count = 1,
+            reacted_by_me = true,
+            reactions = new[] { new { emoji = "❤️", count = 1, reacted_by_me = true } },
+        }));
+        Assert.True(await heartTask);
+
+        ChatMessage mid = store.GetChatMessages("ch-1").Single();
+        Assert.NotNull(mid.Reactions);
+        Assert.Contains(mid.Reactions!, r => r.Emoji == "👍" && r.Count == 1 && r.ReactedByMe);
+        Assert.Contains(mid.Reactions!, r => r.Emoji == "❤️" && r.Count == 1 && r.ReactedByMe);
+
+        // 👍 completes second (with Bob's 👍 too, before ❤️ was visible on that response) -> both stay reconciled.
+        thumbsTcs.SetResult(JsonResponse(new
+        {
+            message_id = "m1",
+            scope = "channel",
+            channel_id = "ch-1",
+            emoji = "👍",
+            count = 2,
+            reacted_by_me = true,
+            reactions = new[] { new { emoji = "👍", count = 2, reacted_by_me = true } },
+        }));
+        Assert.True(await thumbsTask);
+
+        ChatMessage done = store.GetChatMessages("ch-1").Single();
+        Assert.NotNull(done.Reactions);
+        Assert.Equal(2, done.Reactions!.Count);
+        Assert.Contains(done.Reactions, r => r.Emoji == "👍" && r.Count == 2 && r.ReactedByMe);
+        Assert.Contains(done.Reactions, r => r.Emoji == "❤️" && r.Count == 1 && r.ReactedByMe);
+    }
+
+    [Fact]
+    public async Task ToggleChannelMessageReactionAsync_FailedToggleDuringConcurrentSse_RevertsOnlyFailedEmoji()
+    {
+        var thumbsTcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new StubHttpHandler((_, _) => thumbsTcs.Task);
+        var client = new MumboApiClient("http://127.0.0.1:8080", new HttpClient(handler));
+        using var store = CreateConfiguredStore(client);
+
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "message_created",
+            Id: 10,
+            ChannelId: "ch-1",
+            Message: MakeMessageDto(id: "m1", seq: 10, body: "hi"),
+            HasWireEventId: true), uiContext: null, CancellationToken.None);
+
+        // Optimistically add 👍 (in-flight).
+        Task<bool> thumbsTask = store.ToggleChannelMessageReactionAsync("ch-1", "m1", "👍");
+
+        // While PUT 👍 is in flight, Bob adds ❤️ via SSE.
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "message_reactions_updated",
+            Id: 11,
+            ChannelId: "ch-1",
+            Reaction: new MessageReactionsUpdatedPayload(
+                MessageId: "m1",
+                Scope: "channel",
+                Emoji: "❤️",
+                Count: 1,
+                Actor: "bob",
+                Action: "added",
+                UpdatedAt: "2027-01-02T12:01:00Z",
+                ChannelId: "ch-1"),
+            HasWireEventId: true), uiContext: null, CancellationToken.None);
+
+        // Now PUT 👍 fails with 500 -> 👍 MUST be reverted cleanly without wiping Bob's ❤️.
+        thumbsTcs.SetResult(JsonResponse(
+            new { error = new { code = "internal_error", message = "boom" } },
+            HttpStatusCode.InternalServerError));
+        Assert.False(await thumbsTask);
+
+        ChatMessage afterFail = store.GetChatMessages("ch-1").Single();
+        Assert.NotNull(afterFail.Reactions);
+        MessageReactionSummary only = Assert.Single(afterFail.Reactions!);
+        Assert.Equal("❤️", only.Emoji);
+        Assert.Equal(1, only.Count);
+        Assert.False(only.ReactedByMe);
+    }
+
+    [Fact]
+    public async Task ToggleDirectMessageReactionAsync_ConcurrentSseAndFailureRollback_RevertsOnlyFailedEmoji()
+    {
+        var thumbsTcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var heartTcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new StubHttpHandler((req, _) =>
+        {
+            string uri = req.RequestUri?.AbsoluteUri ?? string.Empty;
+            return uri.Contains(Uri.EscapeDataString("👍"), StringComparison.OrdinalIgnoreCase)
+                ? thumbsTcs.Task
+                : heartTcs.Task;
+        });
+        var client = new MumboApiClient("http://127.0.0.1:8080", new HttpClient(handler));
+        using var store = CreateConfiguredStore(client, localIdentity: "alice");
+
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "direct_message_created",
+            Id: 0,
+            Message: MakeMessageDto(
+                id: "dm-1",
+                seq: 1,
+                scope: "direct",
+                channelId: null,
+                sender: "bob",
+                recipient: "alice",
+                body: "dm body")),
+            uiContext: null, CancellationToken.None);
+
+        Task<bool> thumbsTask = store.ToggleDirectMessageReactionAsync("bob", "dm-1", "👍");
+        Task<bool> heartTask = store.ToggleDirectMessageReactionAsync("bob", "dm-1", "❤️");
+
+        // Concurrent DM SSE adds 😂 from bob.
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "message_reactions_updated",
+            Id: 0,
+            Reaction: new MessageReactionsUpdatedPayload(
+                MessageId: "dm-1",
+                Scope: "direct",
+                Emoji: "😂",
+                Count: 1,
+                Actor: "bob",
+                Action: "added",
+                UpdatedAt: "2027-01-02T12:01:00Z",
+                PeerIdentity: "alice")),
+            uiContext: null, CancellationToken.None);
+
+        // ❤️ succeeds while 👍 fails -> final reactions must contain ❤️ and 😂, with 👍 cleanly removed.
+        heartTcs.SetResult(JsonResponse(new
+        {
+            message_id = "dm-1",
+            scope = "direct",
+            emoji = "❤️",
+            count = 1,
+            reacted_by_me = true,
+            reactions = new[] { new { emoji = "❤️", count = 1, reacted_by_me = true } },
+        }));
+        thumbsTcs.SetResult(JsonResponse(
+            new { error = new { code = "internal_error", message = "dm fail" } },
+            HttpStatusCode.InternalServerError));
+
+        Assert.True(await heartTask);
+        Assert.False(await thumbsTask);
+
+        ChatMessage dmFinal = store.GetDirectMessages("bob").Single();
+        Assert.NotNull(dmFinal.Reactions);
+        Assert.Equal(2, dmFinal.Reactions!.Count);
+        Assert.Contains(dmFinal.Reactions, r => r.Emoji == "❤️" && r.Count == 1 && r.ReactedByMe);
+        Assert.Contains(dmFinal.Reactions, r => r.Emoji == "😂" && r.Count == 1 && !r.ReactedByMe);
+        Assert.DoesNotContain(dmFinal.Reactions, r => r.Emoji == "👍");
+    }
+
+    [Fact]
+    public async Task DeletedTombstone_IgnoresStaleMessageUpdatesLateReactionsAndInFlightReactionResponses()
+    {
+        var reactFailTcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reactLateSuccessTcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int call = 0;
+
+        var handler = new StubHttpHandler((_, _) => ++call == 1 ? reactFailTcs.Task : reactLateSuccessTcs.Task);
+        var client = new MumboApiClient("http://127.0.0.1:8080", new HttpClient(handler));
+        using var store = CreateConfiguredStore(client);
+
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "message_created",
+            Id: 10,
+            ChannelId: "ch-1",
+            Message: MakeMessageDto(
+                id: "m1",
+                seq: 10,
+                body: "original",
+                attachmentIds: ["att_0123456789abcdef0123456789abcdef"],
+                replyToId: "m0"),
+            HasWireEventId: true), uiContext: null, CancellationToken.None);
+
+        // Start two in-flight reactions before the message gets deleted.
+        Task<bool> failReactionTask = store.ToggleChannelMessageReactionAsync("ch-1", "m1", "👍");
+        Task<bool> lateSuccessTask = store.ToggleChannelMessageReactionAsync("ch-1", "m1", "❤️");
+
+        // Server deletes the message via SSE.
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "message_deleted",
+            Id: 11,
+            ChannelId: "ch-1",
+            Message: MakeMessageDto(
+                id: "m1",
+                seq: 10,
+                body: "",
+                deletedAt: "2027-01-02T12:02:00Z"),
+            HasWireEventId: true), uiContext: null, CancellationToken.None);
+
+        // Complete both in-flight reaction calls (404 failure and late 200 success) -> neither may write reactions.
+        reactFailTcs.SetResult(JsonResponse(
+            new { error = new { code = "not_found", message = "deleted" } },
+            HttpStatusCode.NotFound));
+        reactLateSuccessTcs.SetResult(JsonResponse(new
+        {
+            message_id = "m1",
+            scope = "channel",
+            channel_id = "ch-1",
+            emoji = "❤️",
+            count = 1,
+            reacted_by_me = true,
+            reactions = new[] { new { emoji = "❤️", count = 1, reacted_by_me = true } },
+        }));
+
+        Assert.False(await failReactionTask);
+        Assert.True(await lateSuccessTask);
+
+        // Stale message_updated frame (Seq > 0, DeletedAt == null) arrives after deletion -> MUST NOT resurrect fields.
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "message_updated",
+            Id: 12,
+            ChannelId: "ch-1",
+            Message: MakeMessageDto(
+                id: "m1",
+                seq: 10,
+                body: "resurrected body",
+                editedAt: "2027-01-02T12:01:30Z",
+                deletedAt: null,
+                attachmentIds: ["att_0123456789abcdef0123456789abcdef"],
+                reactions: [new MessageReactionSummary("🎉", 3, false)]),
+            HasWireEventId: true), uiContext: null, CancellationToken.None);
+
+        // Late SSE message_reactions_updated arrives for the deleted channel message -> MUST be ignored.
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "message_reactions_updated",
+            Id: 13,
+            ChannelId: "ch-1",
+            Reaction: new MessageReactionsUpdatedPayload(
+                MessageId: "m1",
+                Scope: "channel",
+                Emoji: "🎉",
+                Count: 1,
+                Actor: "bob",
+                Action: "added",
+                UpdatedAt: "2027-01-02T12:02:30Z",
+                ChannelId: "ch-1"),
+            HasWireEventId: true), uiContext: null, CancellationToken.None);
+
+        ChatMessage tombstone = store.GetChatMessages("ch-1").Single();
+        Assert.NotNull(tombstone.DeletedAt);
+        Assert.Equal(string.Empty, tombstone.Body);
+        Assert.Null(tombstone.AttachmentIds);
+        Assert.Null(tombstone.EditedAt);
+        Assert.Null(tombstone.Reactions);
+        Assert.Equal("m0", tombstone.ReplyToId);
+
+        // Verify DM tombstone also rejects stale direct_message_updated and late message_reactions_updated.
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "direct_message_created",
+            Id: 0,
+            Message: MakeMessageDto(
+                id: "dm-del",
+                seq: 5,
+                scope: "direct",
+                channelId: null,
+                sender: "alice",
+                recipient: "bob",
+                body: "secret dm")),
+            uiContext: null, CancellationToken.None);
+
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "direct_message_deleted",
+            Id: 0,
+            Message: MakeMessageDto(
+                id: "dm-del",
+                seq: 5,
+                scope: "direct",
+                channelId: null,
+                sender: "alice",
+                recipient: "bob",
+                body: "",
+                deletedAt: "2027-01-02T12:03:00Z")),
+            uiContext: null, CancellationToken.None);
+
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "direct_message_updated",
+            Id: 0,
+            Message: MakeMessageDto(
+                id: "dm-del",
+                seq: 5,
+                scope: "direct",
+                channelId: null,
+                sender: "alice",
+                recipient: "bob",
+                body: "stale dm edit",
+                editedAt: "2027-01-02T12:02:45Z",
+                reactions: [new MessageReactionSummary("🔥", 1, false)])),
+            uiContext: null, CancellationToken.None);
+
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "message_reactions_updated",
+            Id: 0,
+            Reaction: new MessageReactionsUpdatedPayload(
+                MessageId: "dm-del",
+                Scope: "direct",
+                Emoji: "🔥",
+                Count: 1,
+                Actor: "bob",
+                Action: "added",
+                UpdatedAt: "2027-01-02T12:03:10Z",
+                PeerIdentity: "alice")),
+            uiContext: null, CancellationToken.None);
+
+        ChatMessage dmTombstone = store.GetDirectMessages("bob").Single();
+        Assert.NotNull(dmTombstone.DeletedAt);
+        Assert.Equal(string.Empty, dmTombstone.Body);
+        Assert.Null(dmTombstone.EditedAt);
+        Assert.Null(dmTombstone.Reactions);
+    }
+
+    [Fact]
+    public async Task DeleteChannelMessageAsync_FailedOptimisticDeleteRollsBack_UnlessServerTombstoneAlreadyLanded()
+    {
+        var delete1Tcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delete2Tcs = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int call = 0;
+
+        var handler = new StubHttpHandler((_, _) => ++call == 1 ? delete1Tcs.Task : delete2Tcs.Task);
+        var client = new MumboApiClient("http://127.0.0.1:8080", new HttpClient(handler));
+        using var store = CreateConfiguredStore(client);
+
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "message_created",
+            Id: 10,
+            ChannelId: "ch-1",
+            Message: MakeMessageDto(id: "m1", seq: 10, body: "keep me"),
+            HasWireEventId: true), uiContext: null, CancellationToken.None);
+
+        // Case 1: Optimistic delete fails with 403 -> restores original body cleanly.
+        Task<bool> del1 = store.DeleteChannelMessageAsync("ch-1", "m1");
+        Assert.NotNull(store.GetChatMessages("ch-1").Single().DeletedAt);
+        delete1Tcs.SetResult(JsonResponse(
+            new { error = new { code = "forbidden", message = "denied" } },
+            HttpStatusCode.Forbidden));
+        Assert.False(await del1);
+
+        ChatMessage restored = store.GetChatMessages("ch-1").Single();
+        Assert.Null(restored.DeletedAt);
+        Assert.Equal("keep me", restored.Body);
+
+        // Case 2: Optimistic delete in flight, server SSE message_deleted arrives first, then HTTP drops -> stays tombstone!
+        Task<bool> del2 = store.DeleteChannelMessageAsync("ch-1", "m1");
+        await store.HandleServerEventAsync(new ServerEvent(
+            Type: "message_deleted",
+            Id: 11,
+            ChannelId: "ch-1",
+            Message: MakeMessageDto(id: "m1", seq: 10, body: "", deletedAt: "2027-01-02T12:05:00Z"),
+            HasWireEventId: true), uiContext: null, CancellationToken.None);
+        delete2Tcs.SetException(new HttpRequestException("connection reset"));
+        Assert.False(await del2);
+
+        ChatMessage confirmedTombstone = store.GetChatMessages("ch-1").Single();
+        Assert.NotNull(confirmedTombstone.DeletedAt);
+        Assert.Equal(string.Empty, confirmedTombstone.Body);
     }
 }

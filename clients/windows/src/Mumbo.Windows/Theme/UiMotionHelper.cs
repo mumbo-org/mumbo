@@ -80,6 +80,11 @@ public static class UiMotionHelper
         state.TargetVisible = visible;
         int generation = ++state.Generation;
         StopAndClear(ref state.ActiveStoryboard);
+        if (!visible && PressStates.TryGetValue(element, out PressFeedbackState? pressState))
+        {
+            pressState.IsPressed = false;
+            StopAndClear(ref pressState.ActiveStoryboard);
+        }
 
         ResolvedUiMotion resolved = UiMotionTokens.Resolve(token, animationsEnabled);
         bool useScale = Math.Abs(initialScale - 1.0) > 0.001;
@@ -436,6 +441,15 @@ public static class UiMotionHelper
 
         void ApplyPress(bool pressed)
         {
+            if (element.Visibility != Visibility.Visible
+                || (VisibilityStates.TryGetValue(element, out VisibilityMotionState? visState)
+                    && visState.TargetVisible == false))
+            {
+                state.IsPressed = false;
+                StopAndClear(ref state.ActiveStoryboard);
+                return;
+            }
+
             if (state.IsPressed == pressed)
             {
                 return;

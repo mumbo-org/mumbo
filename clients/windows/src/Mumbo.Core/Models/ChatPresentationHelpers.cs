@@ -1630,6 +1630,19 @@ public static class TimelineScrollPolicy
         return new TimelineScrollBottomState(showsButton, isLocked);
     }
 
+    /// <summary>
+    /// Returns whether a programmatic scroll-to-bottom (<c>ScrollViewer.ChangeView</c>) must keep
+    /// the programmatic-jump guard active until the asynchronous <c>ViewChanged</c> (or settle timer)
+    /// confirms the updated <c>VerticalOffset</c>, regardless of whether animation was disabled.
+    /// </summary>
+    public static bool ShouldWaitForProgrammaticScrollSettle(
+        bool scrollStarted,
+        double distanceFromBottomAfterChangeView,
+        double hideThreshold = HideDistanceThreshold) =>
+        scrollStarted
+        && double.IsFinite(distanceFromBottomAfterChangeView)
+        && distanceFromBottomAfterChangeView > hideThreshold;
+
     /// <summary>Returns whether the timeline is close enough to the bottom to follow new messages.</summary>
     public static bool IsLockedToBottom(double distanceFromBottom) =>
         !double.IsFinite(distanceFromBottom) || distanceFromBottom <= BottomLockThreshold;

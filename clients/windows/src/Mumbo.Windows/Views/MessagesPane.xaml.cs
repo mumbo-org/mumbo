@@ -4242,7 +4242,13 @@ public sealed partial class MessagesPane : UserControl
         };
         if (isElevated && _isLightTheme)
         {
-            pill.Shadow = new ThemeShadow();
+            var shadow = new ThemeShadow();
+            if (MessagesScrollViewer is not null)
+            {
+                shadow.Receivers.Add(MessagesScrollViewer);
+            }
+
+            pill.Shadow = shadow;
             pill.Translation = new System.Numerics.Vector3(0.0f, 0.0f, 8.0f);
         }
 
@@ -5144,17 +5150,20 @@ public sealed partial class MessagesPane : UserControl
         }
 
         _pendingScrollToBottom = false;
-        _programmaticJumpLastDistance = TimelineScrollPolicy.ComputeDistanceFromBottom(
-            MessagesScrollViewer.ScrollableHeight,
-            MessagesScrollViewer.VerticalOffset,
-            MessagesScrollViewer.ExtentHeight,
-            MessagesScrollViewer.ViewportHeight);
         bool scrollStarted = MessagesScrollViewer.ChangeView(
             null,
             MessagesScrollViewer.ScrollableHeight,
             null,
             disableAnimation: _pendingScrollDisableAnimation);
-        _isScrollingToBottom = scrollStarted && !_pendingScrollDisableAnimation;
+        double distanceAfterChangeView = TimelineScrollPolicy.ComputeDistanceFromBottom(
+            MessagesScrollViewer.ScrollableHeight,
+            MessagesScrollViewer.VerticalOffset,
+            MessagesScrollViewer.ExtentHeight,
+            MessagesScrollViewer.ViewportHeight);
+        _programmaticJumpLastDistance = distanceAfterChangeView;
+        _isScrollingToBottom = TimelineScrollPolicy.ShouldWaitForProgrammaticScrollSettle(
+            scrollStarted,
+            distanceAfterChangeView);
         if (_isScrollingToBottom)
         {
             StartProgrammaticScrollSettleTimer();

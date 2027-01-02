@@ -206,6 +206,110 @@ public static class MessageReactionPolicy
         return list;
     }
 
+    /// <summary>
+    /// Reconciles only <paramref name="emoji"/> in <paramref name="current"/> using the authoritative
+    /// entry (or absence) from <paramref name="serverReactions"/>, leaving all other emojis intact so
+    /// concurrent in-flight toggles on other emojis are never overwritten.
+    /// </summary>
+    public static IReadOnlyList<MessageReactionSummary> ReconcileSingleEmojiFromServerResponse(
+        IReadOnlyList<MessageReactionSummary>? current,
+        IReadOnlyList<MessageReactionSummary>? serverReactions,
+        string emoji)
+    {
+        string target = (emoji ?? string.Empty).Trim();
+        var list = current is { Count: > 0 }
+            ? new List<MessageReactionSummary>(current)
+            : new List<MessageReactionSummary>(1);
+        if (target.Length == 0)
+        {
+            return list;
+        }
+
+        MessageReactionSummary? authoritative = null;
+        if (serverReactions is { Count: > 0 })
+        {
+            for (int i = 0; i < serverReactions.Count; i++)
+            {
+                if (string.Equals(serverReactions[i].Emoji, target, StringComparison.Ordinal))
+                {
+                    authoritative = serverReactions[i];
+                    break;
+                }
+            }
+        }
+
+        int idx = list.FindIndex(r => string.Equals(r.Emoji, target, StringComparison.Ordinal));
+        if (authoritative is null || authoritative.Count <= 0)
+        {
+            if (idx >= 0)
+            {
+                list.RemoveAt(idx);
+            }
+        }
+        else if (idx >= 0)
+        {
+            list[idx] = authoritative;
+        }
+        else
+        {
+            list.Add(authoritative);
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// Reverts a failed optimistic toggle for a single <paramref name="emoji"/> against the message's
+    /// live reaction list, preserving concurrent toggles on other emojis and SSE updates.
+    /// </summary>
+    public static IReadOnlyList<MessageReactionSummary> RevertOptimisticToggle(
+        IReadOnlyList<MessageReactionSummary>? current,
+        string emoji,
+        bool wasAdd)
+    {
+        string target = (emoji ?? string.Empty).Trim();
+        var list = current is { Count: > 0 }
+            ? new List<MessageReactionSummary>(current)
+            : new List<MessageReactionSummary>(1);
+        if (target.Length == 0)
+        {
+            return list;
+        }
+
+        int idx = list.FindIndex(r => string.Equals(r.Emoji, target, StringComparison.Ordinal));
+        if (wasAdd)
+        {
+            if (idx >= 0 && list[idx].ReactedByMe)
+            {
+                int nextCount = list[idx].Count - 1;
+                if (nextCount <= 0)
+                {
+                    list.RemoveAt(idx);
+                }
+                else
+                {
+                    list[idx] = list[idx] with { Count = nextCount, ReactedByMe = false };
+                }
+            }
+        }
+        else
+        {
+            if (idx >= 0)
+            {
+                if (!list[idx].ReactedByMe)
+                {
+                    list[idx] = list[idx] with { Count = list[idx].Count + 1, ReactedByMe = true };
+                }
+            }
+            else
+            {
+                list.Add(new MessageReactionSummary(target, Count: 1, ReactedByMe: true));
+            }
+        }
+
+        return list;
+    }
+
     /// <summary>Compares two reaction summary lists for exact structural equality.</summary>
     public static bool AreEqual(
         IReadOnlyList<MessageReactionSummary>? left,

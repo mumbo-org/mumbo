@@ -173,6 +173,7 @@ export interface MessageMutationResponse {
 /** Mirrors `MessageDeleteResponse` in protocol/openapi.yaml 1:1. */
 export interface MessageDeleteResponse {
   message: ChannelMessageDTO;
+  deleted: boolean;
   already_deleted: boolean;
 }
 

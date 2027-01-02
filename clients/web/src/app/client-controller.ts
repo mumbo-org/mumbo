@@ -135,9 +135,11 @@ import {
   normalizePreconnectServerUrl,
   preferredDisplayLabel,
   pruneExpiredTyping,
+  reconcileSingleEmojiReaction,
   resolveDirectReactionPeerIdentity,
   resolveEffectiveLocalIdentity,
   resolveSelectedDeviceId,
+  rollbackSingleEmojiReaction,
   sanitizeIdentity,
   sanitizeSwitchErrorMessage,
   saveAudioPreferences,
@@ -415,6 +417,10 @@ export class MumboWebClientController {
   private sessionScopeGeneration = 0;
   private eventSequenceApplied = 0;
   private directConversationsMutationGeneration = 0;
+  private reactionMutationSeq = 0;
+  private readonly latestReactionSeqByMessage = new Map<string, number>();
+  private readonly latestReactionSeqByEmoji = new Map<string, number>();
+  private readonly inflightReactionsByMessage = new Map<string, number>();
   private state: WebAppViewState = {
     ...INITIAL_WEB_APP_STATE,
     readCursorsByChannel: {},
@@ -6527,6 +6533,40 @@ export class MumboWebClientController {
     }
   }
 
+  private clearReactionMutationState(): void {
+    this.latestReactionSeqByMessage.clear();
+    this.latestReactionSeqByEmoji.clear();
+    this.inflightReactionsByMessage.clear();
+  }
+
+  private beginReactionMutation(
+    scope: "channel" | "direct",
+    targetId: string,
+    messageId: string,
+    emoji: string,
+  ): { msgKey: string; emojiKey: string; seq: number } {
+    const msgKey = `${scope}:${targetId}:${messageId}`;
+    const emojiKey = `${msgKey}:${emoji}`;
+    const seq = ++this.reactionMutationSeq;
+    this.latestReactionSeqByMessage.set(msgKey, seq);
+    this.latestReactionSeqByEmoji.set(emojiKey, seq);
+    this.inflightReactionsByMessage.set(msgKey, (this.inflightReactionsByMessage.get(msgKey) ?? 0) + 1);
+    return { msgKey, emojiKey, seq };
+  }
+
+  private finishReactionMutationInflight(msgKey: string, expectedScope: number): number {
+    if (this.disposed || expectedScope !== this.sessionScopeGeneration) {
+      return 0;
+    }
+    const next = Math.max(0, (this.inflightReactionsByMessage.get(msgKey) ?? 1) - 1);
+    if (next <= 0) {
+      this.inflightReactionsByMessage.delete(msgKey);
+      return 0;
+    }
+    this.inflightReactionsByMessage.set(msgKey, next);
+    return next;
+  }
+
   async toggleChannelMessageReaction(
     channelId: string,
     messageId: string,
@@ -6551,8 +6591,7 @@ export class MumboWebClientController {
       return { ok: false, error: "Join a channel to react to messages.", status: 401 };
     }
 
-    const prevReactions = prevEntry.reactions;
-    const toggled = applyOptimisticReactionToggle(prevReactions, emoji);
+    const toggled = applyOptimisticReactionToggle(prevEntry.reactions, emoji);
     if (toggled.limitExceeded) {
       this.pushToast("error", labels.reactionFailedTitle, labels.reactionLimitDetail);
       return { ok: false, error: labels.reactionLimitDetail, status: 409 };
@@ -6561,6 +6600,13 @@ export class MumboWebClientController {
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
     const expectedIdentity = this.effectiveLocalIdentity();
+    const { msgKey, emojiKey, seq: mySeq } = this.beginReactionMutation(
+      "channel",
+      trimmedChannelId,
+      trimmedMessageId,
+      emoji,
+    );
+    let inflightFinished = false;
 
     this.patch({
       messagesByChannel: {
@@ -6581,6 +6627,8 @@ export class MumboWebClientController {
         toggled.action === "add"
           ? await api.addChannelMessageReaction(trimmedChannelId, trimmedMessageId, emoji, token)
           : await api.removeChannelMessageReaction(trimmedChannelId, trimmedMessageId, emoji, token);
+      inflightFinished = true;
+      const remainingInflight = this.finishReactionMutationInflight(msgKey, expectedScope);
       if (
         this.disposed ||
         expectedScope !== this.sessionScopeGeneration ||
@@ -6589,23 +6637,35 @@ export class MumboWebClientController {
       ) {
         return { ok: true };
       }
+      const isLatestForMessage = this.latestReactionSeqByMessage.get(msgKey) === mySeq;
+      const isLatestForEmoji = this.latestReactionSeqByEmoji.get(emojiKey) === mySeq;
+      if (!isLatestForEmoji) {
+        return { ok: true };
+      }
       const canonicalReactions = sanitizeReactionSummaries(res.reactions);
       const currentList = this.state.messagesByChannel[trimmedChannelId] ?? [];
       this.patch({
         messagesByChannel: {
           ...this.state.messagesByChannel,
-          [trimmedChannelId]: currentList.map((m) =>
-            m.id === trimmedMessageId && !m.deletedAt
-              ? {
-                  ...m,
-                  reactions: canonicalReactions.length > 0 ? canonicalReactions : undefined,
-                }
-              : m,
-          ),
+          [trimmedChannelId]: currentList.map((m) => {
+            if (m.id !== trimmedMessageId || m.deletedAt) return m;
+            const nextReactions =
+              remainingInflight === 0 && isLatestForMessage
+                ? canonicalReactions
+                : reconcileSingleEmojiReaction(m.reactions, canonicalReactions, emoji);
+            return {
+              ...m,
+              reactions: nextReactions.length > 0 ? nextReactions : undefined,
+            };
+          }),
         },
       });
       return { ok: true };
     } catch (err) {
+      if (!inflightFinished) {
+        inflightFinished = true;
+        this.finishReactionMutationInflight(msgKey, expectedScope);
+      }
       const status = err instanceof MumboAPIError ? err.status : undefined;
       const code = err instanceof MumboAPIError ? err.code : "";
       const detail =
@@ -6618,15 +6678,22 @@ export class MumboWebClientController {
         expectedServerUrl === this.state.serverUrl &&
         expectedIdentity === this.effectiveLocalIdentity()
       ) {
-        const currentList = this.state.messagesByChannel[trimmedChannelId] ?? [];
-        this.patch({
-          messagesByChannel: {
-            ...this.state.messagesByChannel,
-            [trimmedChannelId]: currentList.map((m) =>
-              m.id === trimmedMessageId ? { ...m, reactions: prevReactions } : m,
-            ),
-          },
-        });
+        if (this.latestReactionSeqByEmoji.get(emojiKey) === mySeq) {
+          const currentList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+          this.patch({
+            messagesByChannel: {
+              ...this.state.messagesByChannel,
+              [trimmedChannelId]: currentList.map((m) => {
+                if (m.id !== trimmedMessageId || m.deletedAt) return m;
+                const rolledBack = rollbackSingleEmojiReaction(m.reactions, emoji, toggled.action);
+                return {
+                  ...m,
+                  reactions: rolledBack.length > 0 ? rolledBack : undefined,
+                };
+              }),
+            },
+          });
+        }
         this.pushToast("error", labels.reactionFailedTitle, detail);
       }
       return { ok: false, error: detail, status };
@@ -6657,8 +6724,7 @@ export class MumboWebClientController {
       return { ok: false, error: "Direct message unavailable.", status: 401 };
     }
 
-    const prevReactions = prevEntry.reactions;
-    const toggled = applyOptimisticReactionToggle(prevReactions, emoji);
+    const toggled = applyOptimisticReactionToggle(prevEntry.reactions, emoji);
     if (toggled.limitExceeded) {
       this.pushToast("error", labels.reactionFailedTitle, labels.reactionLimitDetail);
       return { ok: false, error: labels.reactionLimitDetail, status: 409 };
@@ -6667,6 +6733,13 @@ export class MumboWebClientController {
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
     const expectedIdentity = this.effectiveLocalIdentity();
+    const { msgKey, emojiKey, seq: mySeq } = this.beginReactionMutation(
+      "direct",
+      trimmedPeer,
+      trimmedMessageId,
+      emoji,
+    );
+    let inflightFinished = false;
 
     this.patch({
       directMessagesByPeer: {
@@ -6687,6 +6760,8 @@ export class MumboWebClientController {
         toggled.action === "add"
           ? await api.addDirectMessageReaction(trimmedPeer, trimmedMessageId, emoji, token)
           : await api.removeDirectMessageReaction(trimmedPeer, trimmedMessageId, emoji, token);
+      inflightFinished = true;
+      const remainingInflight = this.finishReactionMutationInflight(msgKey, expectedScope);
       if (
         this.disposed ||
         expectedScope !== this.sessionScopeGeneration ||
@@ -6695,23 +6770,35 @@ export class MumboWebClientController {
       ) {
         return { ok: true };
       }
+      const isLatestForMessage = this.latestReactionSeqByMessage.get(msgKey) === mySeq;
+      const isLatestForEmoji = this.latestReactionSeqByEmoji.get(emojiKey) === mySeq;
+      if (!isLatestForEmoji) {
+        return { ok: true };
+      }
       const canonicalReactions = sanitizeReactionSummaries(res.reactions);
       const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
       this.patch({
         directMessagesByPeer: {
           ...this.state.directMessagesByPeer,
-          [trimmedPeer]: currentList.map((m) =>
-            m.id === trimmedMessageId && !m.deletedAt
-              ? {
-                  ...m,
-                  reactions: canonicalReactions.length > 0 ? canonicalReactions : undefined,
-                }
-              : m,
-          ),
+          [trimmedPeer]: currentList.map((m) => {
+            if (m.id !== trimmedMessageId || m.deletedAt) return m;
+            const nextReactions =
+              remainingInflight === 0 && isLatestForMessage
+                ? canonicalReactions
+                : reconcileSingleEmojiReaction(m.reactions, canonicalReactions, emoji);
+            return {
+              ...m,
+              reactions: nextReactions.length > 0 ? nextReactions : undefined,
+            };
+          }),
         },
       });
       return { ok: true };
     } catch (err) {
+      if (!inflightFinished) {
+        inflightFinished = true;
+        this.finishReactionMutationInflight(msgKey, expectedScope);
+      }
       const status = err instanceof MumboAPIError ? err.status : undefined;
       const code = err instanceof MumboAPIError ? err.code : "";
       const detail =
@@ -6724,15 +6811,22 @@ export class MumboWebClientController {
         expectedServerUrl === this.state.serverUrl &&
         expectedIdentity === this.effectiveLocalIdentity()
       ) {
-        const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
-        this.patch({
-          directMessagesByPeer: {
-            ...this.state.directMessagesByPeer,
-            [trimmedPeer]: currentList.map((m) =>
-              m.id === trimmedMessageId ? { ...m, reactions: prevReactions } : m,
-            ),
-          },
-        });
+        if (this.latestReactionSeqByEmoji.get(emojiKey) === mySeq) {
+          const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+          this.patch({
+            directMessagesByPeer: {
+              ...this.state.directMessagesByPeer,
+              [trimmedPeer]: currentList.map((m) => {
+                if (m.id !== trimmedMessageId || m.deletedAt) return m;
+                const rolledBack = rollbackSingleEmojiReaction(m.reactions, emoji, toggled.action);
+                return {
+                  ...m,
+                  reactions: rolledBack.length > 0 ? rolledBack : undefined,
+                };
+              }),
+            },
+          });
+        }
         this.pushToast("error", labels.reactionFailedTitle, detail);
       }
       return { ok: false, error: detail, status };
@@ -7362,6 +7456,7 @@ export class MumboWebClientController {
       sender_name: senderName,
       channel_id: channelId,
       body,
+      ...(trimmedReplyToId ? { reply_to_id: trimmedReplyToId } : {}),
       ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
       ...(mentionIdentities.length > 0 ? { mention_identities: mentionIdentities } : {}),
       ...(mentionAll ? { mention_all: true } : {}),
@@ -8291,6 +8386,7 @@ export class MumboWebClientController {
     this.clearActiveAuthSession({ bumpGeneration: true, restoreGuestIdentity: false });
     this.clearStreamHandlers();
     this.clearAllTyping(false);
+    this.clearReactionMutationState();
     this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
     clearMessageTokenCache();
@@ -8584,6 +8680,10 @@ export class MumboWebClientController {
       if (payload.scope === "channel" && payload.channel_id) {
         const existing = nextMessagesByChannel[payload.channel_id] ?? [];
         if (existing.some((m) => m.id === payload.message_id && !m.deletedAt)) {
+          const msgKey = `channel:${payload.channel_id}:${payload.message_id}`;
+          if (this.inflightReactionsByMessage.has(msgKey)) {
+            this.latestReactionSeqByMessage.set(msgKey, ++this.reactionMutationSeq);
+          }
           nextMessagesByChannel = {
             ...nextMessagesByChannel,
             [payload.channel_id]: existing.map((m) => {
@@ -8605,6 +8705,10 @@ export class MumboWebClientController {
         if (peerIdentity) {
           const existing = nextDirectMessagesByPeer[peerIdentity] ?? [];
           if (existing.some((m) => m.id === payload.message_id && !m.deletedAt)) {
+            const msgKey = `direct:${peerIdentity}:${payload.message_id}`;
+            if (this.inflightReactionsByMessage.has(msgKey)) {
+              this.latestReactionSeqByMessage.set(msgKey, ++this.reactionMutationSeq);
+            }
             nextDirectMessagesByPeer = {
               ...nextDirectMessagesByPeer,
               [peerIdentity]: existing.map((m) => {
@@ -9420,6 +9524,7 @@ export class MumboWebClientController {
     this.directReadDebounceTimers.clear();
     this.lastReportedChannelCursorByChannel.clear();
     this.lastReportedDirectCursorByPeer.clear();
+    this.clearReactionMutationState();
     if (clearMessages) {
       this.clearUserAvatarCache();
     }

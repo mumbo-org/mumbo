@@ -3698,7 +3698,7 @@ export function ChatPane({
 
       {msgContextMenu && (() => {
         const ctxEntry = entries.find((m) => m.id === msgContextMenu.messageId);
-        if (!ctxEntry) return null;
+        if (!ctxEntry || ctxEntry.deletedAt) return null;
         const menuModel = resolveUnifiedMessageContextMenu({
           entry: ctxEntry,
           selectedText: msgContextMenu.selectedText,
@@ -3921,7 +3921,8 @@ export function ChatPane({
 
       {reactionPicker && (() => {
         const pickerEntry = entries.find((m) => m.id === reactionPicker.messageId);
-        const existingReactions = pickerEntry?.reactions ?? [];
+        if (!pickerEntry || pickerEntry.deletedAt) return null;
+        const existingReactions = pickerEntry.reactions ?? [];
         const canSubmitCustom = isValidReactionEmoji(customEmojiDraft);
         return (
           <div

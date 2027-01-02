@@ -3510,6 +3510,7 @@ export interface MumboTextMessagePayload {
   /** Informational only; receivers MUST replace with local active channel ID. */
   channel_id?: string;
   body: string;
+  reply_to_id?: string;
   attachment_ids?: string[];
   mention_identities?: string[];
   mention_all?: boolean;

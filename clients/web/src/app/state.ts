@@ -2701,39 +2701,40 @@ export function dedupeAndMergeMessages(
         Boolean(entry.deletedAt) &&
         (!prev.deletedAt || compareIsoTimestamps(entry.deletedAt, prev.deletedAt) > 0);
       const entryHasNewerEditedAt =
+        !prev.deletedAt &&
+        !entry.deletedAt &&
         Boolean(entry.editedAt) &&
         (!prev.editedAt || compareIsoTimestamps(entry.editedAt, prev.editedAt) > 0);
       const isNewerMutationAtSameSeq = sameSeq && (entryHasNewerDeletedAt || entryHasNewerEditedAt);
+      const effectiveDeletedAt = entryHasNewerDeletedAt
+        ? entry.deletedAt
+        : (prev.deletedAt ?? entry.deletedAt);
       // Preserve authoritative server id/seq and delivered status when merging,
       // while letting newer edits/deletes overwrite stale bodies at equal id & seq.
+      // Once tombstoned (`effectiveDeletedAt`), older edits/replays can never resurrect cleared fields.
       const preferNew =
         entrySeq > prevSeq ||
         (prev.status === "pending" && entry.status === "sent") ||
         (prev.status === "failed" && entry.status === "sent") ||
         entry.id !== prev.id ||
         isNewerMutationAtSameSeq;
-      const next: ChatMessageEntry = preferNew
+      const baseNext: ChatMessageEntry = preferNew
         ? {
             ...prev,
             ...entry,
             ...(isNewerMutationAtSameSeq
               ? {
-                  mentionIdentities: entry.deletedAt ? undefined : entry.mentionIdentities,
-                  mentionAll: entry.deletedAt ? undefined : entry.mentionAll,
-                  editedAt: entry.deletedAt ? undefined : (entry.editedAt ?? prev.editedAt),
-                  deletedAt: entry.deletedAt ?? prev.deletedAt,
-                  reactions: entry.deletedAt ? undefined : (entry.reactions ?? prev.reactions),
+                  mentionIdentities: entry.mentionIdentities,
+                  mentionAll: entry.mentionAll,
+                  editedAt: entry.editedAt ?? prev.editedAt,
                 }
-              : {
-                  reactions: entry.deletedAt ? undefined : (entry.reactions ?? prev.reactions),
-                }),
+              : {}),
+            reactions: entry.reactions ?? prev.reactions,
             replyToId: entry.replyToId ?? prev.replyToId,
             attachmentIds:
-              entry.deletedAt
-                ? undefined
-                : entry.attachmentIds && entry.attachmentIds.length > 0
-                  ? entry.attachmentIds
-                  : prev.attachmentIds,
+              entry.attachmentIds && entry.attachmentIds.length > 0
+                ? entry.attachmentIds
+                : prev.attachmentIds,
             clientMsgId: entry.clientMsgId ?? prev.clientMsgId ?? (prev.id !== entry.id ? prev.id : undefined),
             seq: Math.max(prevSeq, entrySeq) || undefined,
           }
@@ -2741,16 +2742,26 @@ export function dedupeAndMergeMessages(
             ...entry,
             ...prev,
             replyToId: prev.replyToId ?? entry.replyToId,
-            reactions: prev.deletedAt ? undefined : (prev.reactions ?? entry.reactions),
+            reactions: prev.reactions ?? entry.reactions,
             attachmentIds:
-              prev.deletedAt
-                ? undefined
-                : prev.attachmentIds && prev.attachmentIds.length > 0
-                  ? prev.attachmentIds
-                  : entry.attachmentIds,
+              prev.attachmentIds && prev.attachmentIds.length > 0
+                ? prev.attachmentIds
+                : entry.attachmentIds,
             clientMsgId: prev.clientMsgId ?? entry.clientMsgId,
             seq: Math.max(prevSeq, entrySeq) || undefined,
           };
+      const next: ChatMessageEntry = effectiveDeletedAt
+        ? {
+            ...baseNext,
+            body: "",
+            deletedAt: effectiveDeletedAt,
+            editedAt: undefined,
+            mentionIdentities: undefined,
+            mentionAll: undefined,
+            attachmentIds: undefined,
+            reactions: undefined,
+          }
+        : baseNext;
       merged[existingIdx] = next;
       indexById.set(prev.id, existingIdx);
       indexById.set(next.id, existingIdx);
@@ -7033,6 +7044,72 @@ export function applyOptimisticReactionToggle(
   }
   list.push({ emoji, count: 1, reacted_by_me: true });
   return { nextReactions: list, action: "add" };
+}
+
+/**
+ * Reconciles a single `emoji` entry from a canonical server reaction list into
+ * `currentReactions` without clobbering concurrent mutations on other emojis.
+ */
+export function reconcileSingleEmojiReaction(
+  currentReactions: readonly ReactionSummary[] | undefined,
+  canonicalReactions: readonly ReactionSummary[],
+  rawEmoji: string,
+): ReactionSummary[] {
+  const emoji = rawEmoji.trim();
+  const list = (currentReactions ?? []).map((r) => ({ ...r }));
+  const idx = list.findIndex((r) => r.emoji === emoji);
+  const canonical = canonicalReactions.find((r) => r.emoji === emoji);
+  if (!canonical || canonical.count < 1) {
+    if (idx >= 0) {
+      list.splice(idx, 1);
+    }
+    return list;
+  }
+  if (idx >= 0) {
+    list[idx] = { ...canonical };
+  } else {
+    list.push({ ...canonical });
+  }
+  return list;
+}
+
+/**
+ * Reverses a single failed optimistic reaction mutation against `currentReactions`
+ * without clobbering concurrent emoji toggles or SSE reaction updates.
+ */
+export function rollbackSingleEmojiReaction(
+  currentReactions: readonly ReactionSummary[] | undefined,
+  rawEmoji: string,
+  failedAction: "add" | "remove",
+): ReactionSummary[] {
+  const emoji = rawEmoji.trim();
+  const list = (currentReactions ?? []).map((r) => ({ ...r }));
+  const idx = list.findIndex((r) => r.emoji === emoji);
+  if (failedAction === "add") {
+    if (idx >= 0) {
+      const existing = list[idx];
+      if (!existing.reacted_by_me) {
+        return list;
+      }
+      const nextCount = existing.count - 1;
+      if (nextCount <= 0) {
+        list.splice(idx, 1);
+      } else {
+        list[idx] = { emoji, count: nextCount, reacted_by_me: false };
+      }
+    }
+    return list;
+  }
+  // failedAction === "remove": restore caller's removed reaction.
+  if (idx >= 0) {
+    const existing = list[idx];
+    if (!existing.reacted_by_me) {
+      list[idx] = { emoji, count: existing.count + 1, reacted_by_me: true };
+    }
+  } else if (isValidReactionEmoji(emoji)) {
+    list.push({ emoji, count: 1, reacted_by_me: true });
+  }
+  return list;
 }
 
 /**

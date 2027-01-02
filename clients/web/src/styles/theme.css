@@ -10576,6 +10576,7 @@ textarea:focus-visible {
   .toast-banner,
   .live-ondemand-shelf,
   .split-stream-error-banner,
+  .audio-mix-scoped-error,
   .chat-reaction-picker-popover {
     animation: mumbo-fade-only-in var(--motion-reduced-dur) ease-out both !important;
     transform: none !important;
@@ -10592,7 +10593,8 @@ textarea:focus-visible {
   .chat-typing-group,
   .channel-children,
   .dm-list,
-  .audio-mix-badge-content {
+  .audio-mix-badge-content,
+  .chat-drop-overlay {
     animation: mumbo-fade-only-in var(--motion-reduced-fast-dur) ease-out both !important;
     transform: none !important;
   }
@@ -10616,6 +10618,7 @@ textarea:focus-visible {
   .chat-reply-quote,
   .chat-reaction-pill,
   .audio-mix-badge,
+  .audio-mix-footnote-text,
   .mixer-remote-track-item {
     transition:
       opacity var(--motion-reduced-fast-dur) ease-out,

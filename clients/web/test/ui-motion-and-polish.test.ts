@@ -25,13 +25,17 @@ import {
   applyReactionUpdatedEvent,
   areChatGroupRowPropsEqual,
   computeScrollDistanceFromBottom,
+  dedupeAndMergeMessages,
   dtoToChatMessageEntry,
   getMessageActionsLabels,
   isMessageDeletableByUser,
+  reconcileSingleEmojiReaction,
   resolveDirectReactionPeerIdentity,
   resolveScrollToBottomState,
   resolveUnifiedMessageContextMenu,
+  rollbackSingleEmojiReaction,
 } from "../src/app/state.ts";
+import type { MessageDeleteResponse } from "../src/attachments.ts";
 import type { ChatGroupRowComparable, ChatMessageEntry } from "../src/app/state.ts";
 import { MumboWebClientController } from "../src/app/client-controller.ts";
 import { LiveKitWebVoiceTransport } from "../src/livekit-transport.ts";
@@ -588,25 +592,27 @@ test("Issue #1063: MumboAPIClient & controller reaction/delete optimistic update
       );
     }
     if (method === "DELETE") {
-      return new Response(
-        JSON.stringify({
-          already_deleted: false,
-          message: {
-            id: "img-msg-1",
-            seq: 1,
-            client_msg_id: "c-1",
-            scope: url.includes("/direct-messages/") ? "direct" : "channel",
-            channel_id: url.includes("/direct-messages/") ? undefined : "general",
-            sender_identity: "alice",
-            recipient_identity: url.includes("/direct-messages/") ? "bob" : undefined,
-            body: "",
-            format: "plain",
-            created_at: "2026-12-27T12:00:00Z",
-            deleted_at: "2026-12-27T12:05:00Z",
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
+      const deletePayload: MessageDeleteResponse = {
+        deleted: true,
+        already_deleted: false,
+        message: {
+          id: "img-msg-1",
+          seq: 1,
+          client_msg_id: "c-1",
+          scope: url.includes("/direct-messages/") ? "direct" : "channel",
+          channel_id: url.includes("/direct-messages/") ? undefined : "general",
+          sender_identity: "alice",
+          recipient_identity: url.includes("/direct-messages/") ? "bob" : undefined,
+          body: "",
+          format: "plain",
+          created_at: "2026-12-27T12:00:00Z",
+          deleted_at: "2026-12-27T12:05:00Z",
+        },
+      };
+      return new Response(JSON.stringify(deletePayload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
     }
     return new Response("{}", { status: 404 });
   };
@@ -699,6 +705,392 @@ test("Issue #1063: MumboAPIClient & controller reaction/delete optimistic update
   controller.dispose();
 });
 
+test("Issue #1063 rework: concurrent reaction sequencing, out-of-order reconciliation, SSE-safe rollback, and 404-on-deleted tombstone guard", async () => {
+  // Pure helper unit assertions.
+  assert.deepEqual(
+    reconcileSingleEmojiReaction(
+      [
+        { emoji: "👍", count: 1, reacted_by_me: true },
+        { emoji: "❤️", count: 1, reacted_by_me: true },
+      ],
+      [{ emoji: "👍", count: 2, reacted_by_me: true }],
+      "👍",
+    ),
+    [
+      { emoji: "👍", count: 2, reacted_by_me: true },
+      { emoji: "❤️", count: 1, reacted_by_me: true },
+    ],
+  );
+  assert.deepEqual(
+    rollbackSingleEmojiReaction(
+      [
+        { emoji: "👍", count: 1, reacted_by_me: true },
+        { emoji: "😂", count: 2, reacted_by_me: false },
+        { emoji: "🔥", count: 1, reacted_by_me: true },
+      ],
+      "🔥",
+      "add",
+    ),
+    [
+      { emoji: "👍", count: 1, reacted_by_me: true },
+      { emoji: "😂", count: 2, reacted_by_me: false },
+    ],
+  );
+  assert.deepEqual(
+    rollbackSingleEmojiReaction(
+      [{ emoji: "😂", count: 2, reacted_by_me: false }],
+      "😂",
+      "add",
+    ),
+    [{ emoji: "😂", count: 2, reacted_by_me: false }],
+    "Failed add rollback must not decrement peer reaction when reacted_by_me is already false",
+  );
+  assert.deepEqual(
+    rollbackSingleEmojiReaction(
+      [{ emoji: "👍", count: 1, reacted_by_me: false }],
+      "👍",
+      "remove",
+    ),
+    [{ emoji: "👍", count: 2, reacted_by_me: true }],
+  );
+
+  // Deferred fetch helper so we can resolve concurrent HTTP requests in arbitrary order.
+  interface DeferredCall {
+    method: string;
+    url: string;
+    resolve: (res: Response) => void;
+  }
+  const pending: DeferredCall[] = [];
+  const deferredFetch: typeof fetch = (input, init) =>
+    new Promise<Response>((resolve) => {
+      pending.push({
+        method: init?.method ?? "GET",
+        url: String(input),
+        resolve,
+      });
+    });
+
+  const transport = new LiveKitWebVoiceTransport({
+    roomFactory: {
+      createRoom: () => {
+        throw new Error("unused in unit test");
+      },
+    },
+  });
+  const controller = new MumboWebClientController({ transport, fetchImpl: deferredFetch });
+  const api = new MumboAPIClient("https://mumbo.example.test", deferredFetch);
+  const c = controller as unknown as {
+    api: MumboAPIClient;
+    activeJoinToken: string;
+    patch: (partial: Record<string, unknown>) => void;
+    handlePublicEvent: (ev: PublicEvent) => void;
+  };
+  c.api = api;
+  c.activeJoinToken = "tok-alice";
+  c.patch({
+    serverUrl: "https://mumbo.example.test",
+    serverConnected: true,
+    identity: "alice",
+    selectedChannelId: "general",
+    messagesByChannel: {
+      general: [makeEntry({ id: "msg-race-1", body: "Race test" })],
+    },
+    directMessagesByPeer: {
+      bob: [makeEntry({ id: "dm-race-1", variant: "pm", body: "DM race test" })],
+    },
+  });
+
+  // Scenario 1: Rapid PUT 👍 (seq 1) followed by DELETE 👍 (seq 2); DELETE resolves first, stale PUT resolves second.
+  const putThumbs = controller.toggleChannelMessageReaction("general", "msg-race-1", "👍");
+  const delThumbs = controller.toggleChannelMessageReaction("general", "msg-race-1", "👍");
+  assert.equal(pending.length, 2);
+  assert.equal(pending[0].method, "PUT");
+  assert.equal(pending[1].method, "DELETE");
+
+  // Resolve newer DELETE first -> empty reactions.
+  pending[1].resolve(
+    new Response(
+      JSON.stringify({
+        message_id: "msg-race-1",
+        scope: "channel",
+        channel_id: "general",
+        emoji: "👍",
+        count: 0,
+        action: "removed",
+        changed: true,
+        reactions: [],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+  await delThumbs;
+  assert.equal(controller.getState().messagesByChannel.general[0].reactions, undefined);
+
+  // Resolve stale PUT second -> MUST be ignored and MUST NOT revive 👍.
+  pending[0].resolve(
+    new Response(
+      JSON.stringify({
+        message_id: "msg-race-1",
+        scope: "channel",
+        channel_id: "general",
+        emoji: "👍",
+        count: 1,
+        action: "added",
+        changed: true,
+        reactions: [{ emoji: "👍", count: 1, reacted_by_me: true }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+  await putThumbs;
+  assert.equal(
+    controller.getState().messagesByChannel.general[0].reactions,
+    undefined,
+    "Stale PUT response must not overwrite newer DELETE for the same emoji",
+  );
+  pending.length = 0;
+
+  // Scenario 2: Parallel distinct emojis PUT 👍 (seq 3) and PUT ❤️ (seq 4) resolving out-of-order.
+  const parallelThumbs = controller.toggleChannelMessageReaction("general", "msg-race-1", "👍");
+  const parallelHeart = controller.toggleChannelMessageReaction("general", "msg-race-1", "❤️");
+  assert.equal(pending.length, 2);
+
+  // ❤️ resolves first with snapshot containing only ❤️.
+  pending[1].resolve(
+    new Response(
+      JSON.stringify({
+        message_id: "msg-race-1",
+        scope: "channel",
+        channel_id: "general",
+        emoji: "❤️",
+        count: 1,
+        action: "added",
+        changed: true,
+        reactions: [{ emoji: "❤️", count: 1, reacted_by_me: true }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+  await parallelHeart;
+  // 👍 resolves second with snapshot containing only 👍 (predating ❤️).
+  pending[0].resolve(
+    new Response(
+      JSON.stringify({
+        message_id: "msg-race-1",
+        scope: "channel",
+        channel_id: "general",
+        emoji: "👍",
+        count: 1,
+        action: "added",
+        changed: true,
+        reactions: [{ emoji: "👍", count: 1, reacted_by_me: true }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+  await parallelThumbs;
+  assert.deepEqual(controller.getState().messagesByChannel.general[0].reactions, [
+    { emoji: "👍", count: 1, reacted_by_me: true },
+    { emoji: "❤️", count: 1, reacted_by_me: true },
+  ]);
+  pending.length = 0;
+
+  // Scenario 3: While PUT 🔥 is in flight, Bob adds 😂 via SSE, then PUT 🔥 fails (409) -> only 🔥 rolls back, 👍/❤️/😂 stay intact.
+  const failFire = controller.toggleChannelMessageReaction("general", "msg-race-1", "🔥");
+  assert.equal(pending.length, 1);
+  c.handlePublicEvent({
+    id: 30,
+    timestamp: "2026-12-27T12:02:00Z",
+    type: "message_reactions_updated",
+    channel_id: "general",
+    reaction: {
+      message_id: "msg-race-1",
+      scope: "channel",
+      channel_id: "general",
+      emoji: "😂",
+      count: 1,
+      actor: "bob",
+      action: "added",
+      updated_at: "2026-12-27T12:02:00Z",
+    },
+  });
+  pending[0].resolve(
+    new Response(
+      JSON.stringify({ error: { code: "reaction_limit_exceeded", message: "Too many" } }),
+      { status: 409, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+  const fireRes = await failFire;
+  assert.equal(fireRes.ok, false);
+  assert.deepEqual(controller.getState().messagesByChannel.general[0].reactions, [
+    { emoji: "👍", count: 1, reacted_by_me: true },
+    { emoji: "❤️", count: 1, reacted_by_me: true },
+    { emoji: "😂", count: 1, reacted_by_me: false },
+  ]);
+  pending.length = 0;
+
+  // Scenario 3b: While PUT 🎉 is in flight, Bob adds 🤩 via SSE, then PUT 🎉 succeeds with a stale snapshot lacking 🤩 -> preserves 🤩.
+  const okParty = controller.toggleChannelMessageReaction("general", "msg-race-1", "🎉");
+  assert.equal(pending.length, 1);
+  c.handlePublicEvent({
+    id: 31,
+    timestamp: "2026-12-27T12:02:30Z",
+    type: "message_reactions_updated",
+    channel_id: "general",
+    reaction: {
+      message_id: "msg-race-1",
+      scope: "channel",
+      channel_id: "general",
+      emoji: "🤩",
+      count: 1,
+      actor: "bob",
+      action: "added",
+      updated_at: "2026-12-27T12:02:30Z",
+    },
+  });
+  pending[0].resolve(
+    new Response(
+      JSON.stringify({
+        message_id: "msg-race-1",
+        scope: "channel",
+        channel_id: "general",
+        emoji: "🎉",
+        count: 1,
+        action: "added",
+        changed: true,
+        reactions: [
+          { emoji: "👍", count: 1, reacted_by_me: true },
+          { emoji: "❤️", count: 1, reacted_by_me: true },
+          { emoji: "😂", count: 1, reacted_by_me: false },
+          { emoji: "🎉", count: 1, reacted_by_me: true },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+  const partyRes = await okParty;
+  assert.equal(partyRes.ok, true);
+  assert.deepEqual(controller.getState().messagesByChannel.general[0].reactions, [
+    { emoji: "👍", count: 1, reacted_by_me: true },
+    { emoji: "❤️", count: 1, reacted_by_me: true },
+    { emoji: "😂", count: 1, reacted_by_me: false },
+    { emoji: "🎉", count: 1, reacted_by_me: true },
+    { emoji: "🤩", count: 1, reacted_by_me: false },
+  ]);
+  pending.length = 0;
+
+  // Scenario 4: While PUT 🚀 is in flight (channel & DM), message is deleted via SSE and HTTP returns 404 -> MUST NOT resurrect reactions on tombstone.
+  const channelDeletedRace = controller.toggleChannelMessageReaction("general", "msg-race-1", "🚀");
+  const dmDeletedRace = controller.toggleDirectMessageReaction("bob", "dm-race-1", "🚀");
+  assert.equal(pending.length, 2);
+
+  c.handlePublicEvent({
+    id: 32,
+    timestamp: "2026-12-27T12:03:00Z",
+    type: "message_deleted",
+    channel_id: "general",
+    message: {
+      id: "msg-race-1",
+      seq: 1,
+      client_msg_id: "c-race-1",
+      scope: "channel",
+      channel_id: "general",
+      sender_identity: "alice",
+      body: "",
+      format: "plain",
+      created_at: "2026-12-27T12:00:00Z",
+      deleted_at: "2026-12-27T12:03:00Z",
+    },
+  });
+  c.handlePublicEvent({
+    id: 0,
+    timestamp: "2026-12-27T12:03:00Z",
+    type: "direct_message_deleted",
+    message: {
+      id: "dm-race-1",
+      seq: 1,
+      client_msg_id: "c-dm-race-1",
+      scope: "direct",
+      sender_identity: "alice",
+      recipient_identity: "bob",
+      body: "",
+      format: "plain",
+      created_at: "2026-12-27T12:00:00Z",
+      deleted_at: "2026-12-27T12:03:00Z",
+    },
+  });
+
+  pending[0].resolve(
+    new Response(
+      JSON.stringify({ error: { code: "not_found", message: "Message deleted" } }),
+      { status: 404, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+  pending[1].resolve(
+    new Response(
+      JSON.stringify({ error: { code: "not_found", message: "Message deleted" } }),
+      { status: 404, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+  await Promise.all([channelDeletedRace, dmDeletedRace]);
+
+  const channelTomb = controller.getState().messagesByChannel.general[0];
+  assert.ok(channelTomb.deletedAt);
+  assert.equal(channelTomb.reactions, undefined, "404 rollback must not resurrect reactions on deleted channel tombstone");
+  const dmTomb = controller.getState().directMessagesByPeer.bob[0];
+  assert.ok(dmTomb.deletedAt);
+  assert.equal(dmTomb.reactions, undefined, "404 rollback must not resurrect reactions on deleted DM tombstone");
+  controller.dispose();
+});
+
+test("Issue #1063 rework: dedupeAndMergeMessages never resurrects cleared fields on a tombstoned message", () => {
+  const tombstone = makeEntry({
+    id: "msg-tomb-1",
+    seq: 42,
+    body: "",
+    deletedAt: "2026-12-27T12:10:00Z",
+    editedAt: undefined,
+    mentionIdentities: undefined,
+    mentionAll: undefined,
+    attachmentIds: undefined,
+    reactions: undefined,
+  });
+  const staleEditedReplay = makeEntry({
+    id: "msg-tomb-1",
+    seq: 42,
+    body: "Stale edited content that must not resurrect",
+    editedAt: "2026-12-27T12:05:00Z",
+    mentionIdentities: ["bob"],
+    mentionAll: true,
+    attachmentIds: ["att_0123456789abcdef0123456789abcdef"],
+    reactions: [{ emoji: "👍", count: 3, reacted_by_me: true }],
+  });
+
+  // Same-seq older edit arriving AFTER delete tombstone.
+  const mergedAfterDelete = dedupeAndMergeMessages([tombstone], [staleEditedReplay]);
+  assert.equal(mergedAfterDelete.length, 1);
+  assert.equal(mergedAfterDelete[0].deletedAt, "2026-12-27T12:10:00Z");
+  assert.equal(mergedAfterDelete[0].body, "");
+  assert.equal(mergedAfterDelete[0].editedAt, undefined);
+  assert.equal(mergedAfterDelete[0].mentionIdentities, undefined);
+  assert.equal(mergedAfterDelete[0].mentionAll, undefined);
+  assert.equal(mergedAfterDelete[0].attachmentIds, undefined);
+  assert.equal(mergedAfterDelete[0].reactions, undefined);
+
+  // Higher-seq non-deleted frame arriving AFTER tombstone also cannot clear deletedAt or resurrect fields.
+  const mergedHigherSeq = dedupeAndMergeMessages(
+    [tombstone],
+    [{ ...staleEditedReplay, seq: 43 }],
+  );
+  assert.equal(mergedHigherSeq[0].deletedAt, "2026-12-27T12:10:00Z");
+  assert.equal(mergedHigherSeq[0].body, "");
+  assert.equal(mergedHigherSeq[0].editedAt, undefined);
+  assert.equal(mergedHigherSeq[0].mentionIdentities, undefined);
+  assert.equal(mergedHigherSeq[0].mentionAll, undefined);
+  assert.equal(mergedHigherSeq[0].attachmentIds, undefined);
+  assert.equal(mergedHigherSeq[0].reactions, undefined);
+});
+
 test("Issue #1063 static UI, borderless sticky pill, scroll-to-bottom enter/exit, image menu, and motion parity", () => {
   const chatSrc = readFileSync(join(WEB_ROOT, "src/app/ChatPane.tsx"), "utf8");
   const photoSrc = readFileSync(join(WEB_ROOT, "src/app/PhotoStackView.tsx"), "utf8");
@@ -776,4 +1168,14 @@ test("Issue #1063 static UI, borderless sticky pill, scroll-to-bottom enter/exit
   for (const src of [chatSrc, photoSrc, appSrc, treeSrc, mixSrc, cssSrc]) {
     assert.equal(/https?:\/\//i.test(src), false, "Web UI sources must remain strictly zero-CDN");
   }
+
+  // Rework guards: reduced-motion coverage for audio-mix & drop overlay, tombstone overlay dismissal, and MessageDeleteResponse.deleted.
+  const reducedMotionTail = cssSrc.slice(cssSrc.lastIndexOf("@media (prefers-reduced-motion: reduce)"));
+  assert.ok(reducedMotionTail.includes(".audio-mix-scoped-error"), ".audio-mix-scoped-error must be reduced-motion gated");
+  assert.ok(reducedMotionTail.includes(".chat-drop-overlay"), ".chat-drop-overlay must be reduced-motion gated to <= 140ms");
+  assert.ok(reducedMotionTail.includes(".audio-mix-footnote-text"), ".audio-mix-footnote-text must be reduced-motion gated to <= 140ms");
+  assert.ok(chatSrc.includes("if (!ctxEntry || ctxEntry.deletedAt) return null;"));
+  assert.ok(chatSrc.includes("if (!pickerEntry || pickerEntry.deletedAt) return null;"));
+  const attachmentsSrc = readFileSync(join(WEB_ROOT, "src/attachments.ts"), "utf8");
+  assert.match(attachmentsSrc, /interface MessageDeleteResponse\s*\{[\s\S]*?\bdeleted:\s*boolean;/);
 });

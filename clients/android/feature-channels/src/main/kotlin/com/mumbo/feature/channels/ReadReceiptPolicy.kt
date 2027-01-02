@@ -846,6 +846,11 @@ object ReadReceiptPolicy {
                             null
                         },
                     )
+                } else if (shouldMergeReactionsOnEqualEdit(prev, candidate)) {
+                    prev.copy(
+                        replyToId = prev.replyToId ?: candidate.replyToId,
+                        reactions = candidate.reactions,
+                    )
                 } else {
                     prev
                 }
@@ -865,6 +870,17 @@ object ReadReceiptPolicy {
         )
     }
 
+    private fun shouldMergeReactionsOnEqualEdit(
+        prev: ChannelChatMessage,
+        candidate: ChannelChatMessage,
+    ): Boolean {
+        if (prev.seq <= 0L || candidate.seq <= 0L) return false
+        if (!prev.deletedAt.isNullOrBlank() || !candidate.deletedAt.isNullOrBlank()) return false
+        val prevEdited = prev.editedAt?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val candEdited = candidate.editedAt?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        return compareIsoTimestamps(candEdited, prevEdited) == 0
+    }
+
     private fun shouldIncomingReplaceExisting(
         prev: ChannelChatMessage,
         candidate: ChannelChatMessage,
@@ -876,6 +892,7 @@ object ReadReceiptPolicy {
         val prevDeleted = !prev.deletedAt.isNullOrBlank()
         val candDeleted = !candidate.deletedAt.isNullOrBlank()
         if (candDeleted && !prevDeleted) return true
+        if (prevDeleted && candDeleted) return true
         if (prevDeleted && !candDeleted) return false
 
         val prevEdited = prev.editedAt?.trim()?.takeIf { it.isNotEmpty() }

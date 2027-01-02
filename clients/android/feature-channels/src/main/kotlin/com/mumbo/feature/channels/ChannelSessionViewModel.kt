@@ -265,6 +265,9 @@ class ChannelSessionViewModel(
     private var sessionScopeGeneration: Long = 0L
     private var eventSequenceApplied: Long = 0L
     private var directConversationsMutationGeneration: Long = 0L
+    private var reactionMutationSeq: Long = 0L
+    private val latestReactionSeqByMessage = mutableMapOf<String, Long>()
+    private val latestReactionSeqByEmoji = mutableMapOf<String, Long>()
     private val channelReadCursorJobs = mutableMapOf<String, Job>()
     private val directReadCursorJobs = mutableMapOf<String, Job>()
     private val lastReportedChannelCursorByChannel = mutableMapOf<String, Pair<String, Long?>>()
@@ -4568,6 +4571,11 @@ class ChannelSessionViewModel(
             emoji = cleanEmoji,
         )
         if (optimisticReactions == previous.reactions) return
+        val msgKey = "ch:$cleanChannelId:$cleanMessageId"
+        val emojiKey = "$msgKey:$cleanEmoji"
+        val reqSeq = ++reactionMutationSeq
+        latestReactionSeqByMessage[msgKey] = reqSeq
+        latestReactionSeqByEmoji[emojiKey] = reqSeq
         _uiState.update { current ->
             val updated = current.chatMessagesByChannel[cleanChannelId].orEmpty().map { msg ->
                 if (msg.id == cleanMessageId) msg.copy(reactions = optimisticReactions) else msg
@@ -4601,10 +4609,22 @@ class ChannelSessionViewModel(
                 }
             }.onSuccess { response ->
                 if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@onSuccess
+                val isLatestForMessage = latestReactionSeqByMessage[msgKey] == reqSeq
+                val isLatestForEmoji = latestReactionSeqByEmoji[emojiKey] == reqSeq
+                if (!isLatestForMessage && !isLatestForEmoji) return@onSuccess
                 _uiState.update { current ->
                     val updated = current.chatMessagesByChannel[cleanChannelId].orEmpty().map { msg ->
                         if (msg.id == cleanMessageId && msg.deletedAt.isNullOrBlank()) {
-                            msg.copy(reactions = response.reactions)
+                            val nextReactions = if (isLatestForMessage) {
+                                response.reactions
+                            } else {
+                                MessageActionPolicy.reconcileSingleEmojiReaction(
+                                    currentReactions = msg.reactions,
+                                    emoji = cleanEmoji,
+                                    serverReactions = response.reactions,
+                                )
+                            }
+                            msg.copy(reactions = nextReactions)
                         } else {
                             msg
                         }
@@ -4617,13 +4637,25 @@ class ChannelSessionViewModel(
                 if (err is CancellationException) throw err
                 if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@onFailure
                 if (err is UnsupportedOperationException) return@onFailure
-                _uiState.update { current ->
-                    val restored = current.chatMessagesByChannel[cleanChannelId].orEmpty().map { msg ->
-                        if (msg.id == cleanMessageId) msg.copy(reactions = previous.reactions) else msg
+                if (latestReactionSeqByEmoji[emojiKey] == reqSeq) {
+                    _uiState.update { current ->
+                        val restored = current.chatMessagesByChannel[cleanChannelId].orEmpty().map { msg ->
+                            if (msg.id == cleanMessageId && msg.deletedAt.isNullOrBlank()) {
+                                msg.copy(
+                                    reactions = MessageActionPolicy.revertOptimisticReactionToggle(
+                                        currentReactions = msg.reactions,
+                                        emoji = cleanEmoji,
+                                        wasAdded = shouldAdd,
+                                    ),
+                                )
+                            } else {
+                                msg
+                            }
+                        }
+                        current.copy(
+                            chatMessagesByChannel = current.chatMessagesByChannel + (cleanChannelId to restored),
+                        )
                     }
-                    current.copy(
-                        chatMessagesByChannel = current.chatMessagesByChannel + (cleanChannelId to restored),
-                    )
                 }
                 val isChinese = ReadReceiptPolicy.isChineseLocale()
                 val safeErr = redactToken(
@@ -4656,6 +4688,11 @@ class ChannelSessionViewModel(
             emoji = cleanEmoji,
         )
         if (optimisticReactions == previous.reactions) return
+        val msgKey = "dm:$cleanPeer:$cleanMessageId"
+        val emojiKey = "$msgKey:$cleanEmoji"
+        val reqSeq = ++reactionMutationSeq
+        latestReactionSeqByMessage[msgKey] = reqSeq
+        latestReactionSeqByEmoji[emojiKey] = reqSeq
         _uiState.update { current ->
             val updated = current.directMessagesByPeer[cleanPeer].orEmpty().map { msg ->
                 if (msg.id == cleanMessageId) msg.copy(reactions = optimisticReactions) else msg
@@ -4689,10 +4726,22 @@ class ChannelSessionViewModel(
                 }
             }.onSuccess { response ->
                 if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@onSuccess
+                val isLatestForMessage = latestReactionSeqByMessage[msgKey] == reqSeq
+                val isLatestForEmoji = latestReactionSeqByEmoji[emojiKey] == reqSeq
+                if (!isLatestForMessage && !isLatestForEmoji) return@onSuccess
                 _uiState.update { current ->
                     val updated = current.directMessagesByPeer[cleanPeer].orEmpty().map { msg ->
                         if (msg.id == cleanMessageId && msg.deletedAt.isNullOrBlank()) {
-                            msg.copy(reactions = response.reactions)
+                            val nextReactions = if (isLatestForMessage) {
+                                response.reactions
+                            } else {
+                                MessageActionPolicy.reconcileSingleEmojiReaction(
+                                    currentReactions = msg.reactions,
+                                    emoji = cleanEmoji,
+                                    serverReactions = response.reactions,
+                                )
+                            }
+                            msg.copy(reactions = nextReactions)
                         } else {
                             msg
                         }
@@ -4705,13 +4754,25 @@ class ChannelSessionViewModel(
                 if (err is CancellationException) throw err
                 if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@onFailure
                 if (err is UnsupportedOperationException) return@onFailure
-                _uiState.update { current ->
-                    val restored = current.directMessagesByPeer[cleanPeer].orEmpty().map { msg ->
-                        if (msg.id == cleanMessageId) msg.copy(reactions = previous.reactions) else msg
+                if (latestReactionSeqByEmoji[emojiKey] == reqSeq) {
+                    _uiState.update { current ->
+                        val restored = current.directMessagesByPeer[cleanPeer].orEmpty().map { msg ->
+                            if (msg.id == cleanMessageId && msg.deletedAt.isNullOrBlank()) {
+                                msg.copy(
+                                    reactions = MessageActionPolicy.revertOptimisticReactionToggle(
+                                        currentReactions = msg.reactions,
+                                        emoji = cleanEmoji,
+                                        wasAdded = shouldAdd,
+                                    ),
+                                )
+                            } else {
+                                msg
+                            }
+                        }
+                        current.copy(
+                            directMessagesByPeer = current.directMessagesByPeer + (cleanPeer to restored),
+                        )
                     }
-                    current.copy(
-                        directMessagesByPeer = current.directMessagesByPeer + (cleanPeer to restored),
-                    )
                 }
                 val isChinese = ReadReceiptPolicy.isChineseLocale()
                 showFeedback(
@@ -4743,13 +4804,15 @@ class ChannelSessionViewModel(
         ) {
             return
         }
+        val optimisticDeletedAt = "pending:${System.nanoTime()}"
         val optimisticTombstone = previous.copy(
             body = "",
             attachmentIds = emptyList(),
             mentionIdentities = emptyList(),
             mentionAll = false,
+            editedAt = null,
             reactions = emptyList(),
-            deletedAt = formatIsoUtc(System.currentTimeMillis()),
+            deletedAt = optimisticDeletedAt,
         )
         _uiState.update { current ->
             val updated = current.chatMessagesByChannel[cleanChannelId].orEmpty().map { msg ->
@@ -4796,7 +4859,7 @@ class ChannelSessionViewModel(
                 if (err is UnsupportedOperationException) return@onFailure
                 _uiState.update { current ->
                     val restored = current.chatMessagesByChannel[cleanChannelId].orEmpty().map { msg ->
-                        if (msg.id == cleanMessageId) previous else msg
+                        if (msg.id == cleanMessageId && msg.deletedAt == optimisticDeletedAt) previous else msg
                     }
                     current.copy(
                         chatMessagesByChannel = current.chatMessagesByChannel + (cleanChannelId to restored),
@@ -4834,13 +4897,15 @@ class ChannelSessionViewModel(
         }
         val previousConversation = state.directConversations.firstOrNull { it.peerIdentity == cleanPeer }
         val deletedPreview = MessageActionPolicy.deletedTombstoneLabel(ReadReceiptPolicy.isChineseLocale())
+        val optimisticDeletedAt = "pending:${System.nanoTime()}"
         val optimisticTombstone = previous.copy(
             body = "",
             attachmentIds = emptyList(),
             mentionIdentities = emptyList(),
             mentionAll = false,
+            editedAt = null,
             reactions = emptyList(),
-            deletedAt = formatIsoUtc(System.currentTimeMillis()),
+            deletedAt = optimisticDeletedAt,
         )
         _uiState.update { current ->
             val updatedThread = current.directMessagesByPeer[cleanPeer].orEmpty().map { msg ->
@@ -4895,8 +4960,13 @@ class ChannelSessionViewModel(
                 if (!isScopeValid(scope, requireJoinToken = true, matchJoinToken = true)) return@onFailure
                 if (err is UnsupportedOperationException) return@onFailure
                 _uiState.update { current ->
-                    val restoredThread = current.directMessagesByPeer[cleanPeer].orEmpty().map { msg ->
-                        if (msg.id == cleanMessageId) previous else msg
+                    val currentThread = current.directMessagesByPeer[cleanPeer].orEmpty()
+                    val shouldRollback = currentThread.any {
+                        it.id == cleanMessageId && it.deletedAt == optimisticDeletedAt
+                    }
+                    if (!shouldRollback) return@update current
+                    val restoredThread = currentThread.map { msg ->
+                        if (msg.id == cleanMessageId && msg.deletedAt == optimisticDeletedAt) previous else msg
                     }
                     val restoredConversations = if (previousConversation != null) {
                         current.directConversations.map { conv ->
@@ -6893,7 +6963,6 @@ class ChannelSessionViewModel(
             }
 
             PublicEvent.TYPE_MESSAGE_UPDATED,
-            PublicEvent.TYPE_MESSAGE_EDITED,
             PublicEvent.TYPE_MESSAGE_DELETED,
             -> {
                 val dto = event.message ?: return
@@ -6918,7 +6987,6 @@ class ChannelSessionViewModel(
             }
 
             PublicEvent.TYPE_DIRECT_MESSAGE_UPDATED,
-            PublicEvent.TYPE_DIRECT_MESSAGE_EDITED,
             PublicEvent.TYPE_DIRECT_MESSAGE_DELETED,
             -> {
                 val dto = event.message ?: return
@@ -7175,6 +7243,8 @@ class ChannelSessionViewModel(
     private fun advanceSessionScope() {
         sessionScopeGeneration += 1L
         eventSequenceApplied = 0L
+        latestReactionSeqByMessage.clear()
+        latestReactionSeqByEmoji.clear()
         cancelInChannelRttPolling(clearValue = true)
         sfuPrewarmJob?.cancel()
         sfuPrewarmJob = null

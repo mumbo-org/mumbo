@@ -91,7 +91,6 @@ fun LiveBadgePill(
 ) {
     if (count <= 0) return
     val reducedMotion = rememberMochiReducedMotion()
-    val label = if (count > 1) "LIVE $count" else "LIVE"
     val accessibility = if (count == 1) "1 live stream active" else "$count live streams active"
 
     Surface(
@@ -111,17 +110,17 @@ fun LiveBadgePill(
                     .background(Color.White),
             )
             AnimatedContent(
-                targetState = label,
+                targetState = count,
                 transitionSpec = {
                     MumboMotionTokens.numericCountContentTransform(
                         reducedMotion = reducedMotion,
-                        increasing = true,
+                        increasing = targetState >= initialState,
                     )
                 },
                 label = "liveBadgeCount",
-            ) { currentLabel ->
+            ) { currentCount ->
                 Text(
-                    text = currentLabel,
+                    text = if (currentCount > 1) "LIVE $currentCount" else "LIVE",
                     color = Color.White,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,

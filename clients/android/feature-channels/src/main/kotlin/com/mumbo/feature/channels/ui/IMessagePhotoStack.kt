@@ -1059,10 +1059,11 @@ fun IMessagePhotoStack(
                                                         shape = tileShape,
                                                     )
                                                     .combinedClickable(
-                                                        enabled = canTapTile,
                                                         onClick = {
-                                                            activeIndex = globalIdx
-                                                            openOrGateAt(globalIdx, tileBoundsRef.value?.toComposeRect())
+                                                            if (canTapTile) {
+                                                                activeIndex = globalIdx
+                                                                openOrGateAt(globalIdx, tileBoundsRef.value?.toComposeRect())
+                                                            }
                                                         },
                                                         onLongClick = {
                                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)

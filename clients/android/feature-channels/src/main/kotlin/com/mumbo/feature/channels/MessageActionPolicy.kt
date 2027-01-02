@@ -153,6 +153,69 @@ object MessageActionPolicy {
     }
 
     /**
+     * Reverts only the caller's failed optimistic toggle for [emoji] against the latest
+     * [currentReactions], preserving concurrent toggles on other emojis and peer SSE updates.
+     */
+    fun revertOptimisticReactionToggle(
+        currentReactions: List<ReactionSummary>,
+        emoji: String,
+        wasAdded: Boolean,
+    ): List<ReactionSummary> {
+        val cleanEmoji = emoji.trim()
+        if (cleanEmoji.isEmpty()) return currentReactions
+        val existingIdx = currentReactions.indexOfFirst { it.emoji == cleanEmoji }
+        return if (wasAdded) {
+            if (existingIdx < 0) return currentReactions
+            val current = currentReactions[existingIdx]
+            if (!current.reactedByMe) return currentReactions
+            val nextCount = current.count - 1
+            val updated = currentReactions.toMutableList()
+            if (nextCount <= 0) {
+                updated.removeAt(existingIdx)
+            } else {
+                updated[existingIdx] = current.copy(count = nextCount, reactedByMe = false)
+            }
+            updated
+        } else {
+            if (existingIdx >= 0) {
+                val current = currentReactions[existingIdx]
+                if (current.reactedByMe) return currentReactions
+                val updated = currentReactions.toMutableList()
+                updated[existingIdx] = current.copy(count = current.count + 1, reactedByMe = true)
+                updated
+            } else if (currentReactions.size < MAX_DISTINCT_REACTIONS) {
+                currentReactions + ReactionSummary(emoji = cleanEmoji, count = 1, reactedByMe = true)
+            } else {
+                currentReactions
+            }
+        }
+    }
+
+    /**
+     * Reconciles only [emoji] from an authoritative [serverReactions] list against
+     * [currentReactions] when another emoji on the same message has a newer in-flight mutation.
+     */
+    fun reconcileSingleEmojiReaction(
+        currentReactions: List<ReactionSummary>,
+        emoji: String,
+        serverReactions: List<ReactionSummary>,
+    ): List<ReactionSummary> {
+        val cleanEmoji = emoji.trim()
+        if (cleanEmoji.isEmpty()) return currentReactions
+        val serverEntry = serverReactions.firstOrNull { it.emoji == cleanEmoji }
+        val existingIdx = currentReactions.indexOfFirst { it.emoji == cleanEmoji }
+        val updated = currentReactions.toMutableList()
+        if (serverEntry == null || serverEntry.count <= 0) {
+            if (existingIdx >= 0) updated.removeAt(existingIdx)
+        } else if (existingIdx >= 0) {
+            updated[existingIdx] = serverEntry
+        } else {
+            updated.add(serverEntry)
+        }
+        return updated
+    }
+
+    /**
      * Applies an authoritative `message_reactions_updated` SSE payload in place while preserving
      * the viewer's own `reactedByMe` state whenever another user (`actor != localIdentity`) reacted.
      */

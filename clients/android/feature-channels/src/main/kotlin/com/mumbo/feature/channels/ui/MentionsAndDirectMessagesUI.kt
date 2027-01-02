@@ -362,7 +362,7 @@ fun DirectUnreadBadge(
     unreadCount: Int,
     modifier: Modifier = Modifier,
 ) {
-    val badgeText = ReadReceiptPolicy.formatUnreadBadge(unreadCount) ?: return
+    if (ReadReceiptPolicy.formatUnreadBadge(unreadCount) == null) return
     val palette = rememberNeoMumblePalette()
     val reducedMotion = rememberMochiReducedMotion()
     val horizontalPadding = if (unreadCount < 10) 0.dp else 5.dp
@@ -378,17 +378,17 @@ fun DirectUnreadBadge(
             modifier = Modifier.padding(horizontal = horizontalPadding),
         ) {
             AnimatedContent(
-                targetState = badgeText,
+                targetState = unreadCount,
                 transitionSpec = {
                     MumboMotionTokens.numericCountContentTransform(
                         reducedMotion = reducedMotion,
-                        increasing = true,
+                        increasing = targetState >= initialState,
                     )
                 },
                 label = "dmUnreadBadgeCount",
-            ) { labelText ->
+            ) { countValue ->
                 Text(
-                    text = labelText,
+                    text = ReadReceiptPolicy.formatUnreadBadge(countValue) ?: "",
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     color = DirectMessageTokens.UnreadBadgeContent,

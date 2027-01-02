@@ -2475,7 +2475,6 @@ class MumboApiClient(
         internal fun isEphemeralPrivateEvent(event: PublicEvent): Boolean =
             event.type == PublicEvent.TYPE_DIRECT_MESSAGE_CREATED ||
                 event.type == PublicEvent.TYPE_DIRECT_MESSAGE_UPDATED ||
-                event.type == PublicEvent.TYPE_DIRECT_MESSAGE_EDITED ||
                 event.type == PublicEvent.TYPE_DIRECT_MESSAGE_DELETED ||
                 event.type == PublicEvent.TYPE_TYPING_UPDATED ||
                 (event.type == PublicEvent.TYPE_READ_CURSOR_UPDATED && event.readCursor?.scope == "direct") ||

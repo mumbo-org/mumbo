@@ -3275,7 +3275,6 @@ private fun ChannelRowCard(
                         exit = MumboMotionTokens.badgePopExit(reducedMotion),
                     ) {
                         val displayedUnread = if (unreadCount > 0) unreadCount else lastUnreadCount
-                        val displayedText = ReadReceiptPolicy.formatUnreadBadge(displayedUnread) ?: ""
                         Surface(
                             shape = CircleShape,
                             color = palette.unreadBadgeBackground,
@@ -3299,17 +3298,17 @@ private fun ChannelRowCard(
                                 ),
                             ) {
                                 AnimatedContent(
-                                    targetState = displayedText,
+                                    targetState = displayedUnread,
                                     transitionSpec = {
                                         MumboMotionTokens.numericCountContentTransform(
                                             reducedMotion = reducedMotion,
-                                            increasing = true,
+                                            increasing = targetState >= initialState,
                                         )
                                     },
                                     label = "channelUnreadBadgeCount",
-                                ) { textValue ->
+                                ) { countValue ->
                                     Text(
-                                        text = textValue,
+                                        text = ReadReceiptPolicy.formatUnreadBadge(countValue) ?: "",
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = palette.unreadBadgeContent,

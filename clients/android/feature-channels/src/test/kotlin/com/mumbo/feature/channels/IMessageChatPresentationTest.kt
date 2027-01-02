@@ -1395,6 +1395,118 @@ class IMessageChatPresentationTest {
     }
 
     @Test
+    fun revertOptimisticReactionTogglePreservesConcurrentReactionsAndPeerUpdates() {
+        // Optimistic add of 👍 failed after another peer also added 👍 and user concurrently added ❤️.
+        val currentAfterConcurrency = listOf(
+            ReactionSummary("👍", count = 2, reactedByMe = true),
+            ReactionSummary("❤️", count = 1, reactedByMe = true),
+        )
+        val afterAddFailure = MessageActionPolicy.revertOptimisticReactionToggle(
+            currentReactions = currentAfterConcurrency,
+            emoji = "👍",
+            wasAdded = true,
+        )
+        assertEquals(
+            listOf(
+                ReactionSummary("👍", count = 1, reactedByMe = false),
+                ReactionSummary("❤️", count = 1, reactedByMe = true),
+            ),
+            afterAddFailure,
+        )
+
+        // Optimistic remove of solo 😂 failed after user concurrently added 🔥 -> 😂 restored cleanly.
+        val afterRemoveFailure = MessageActionPolicy.revertOptimisticReactionToggle(
+            currentReactions = listOf(ReactionSummary("🔥", count = 1, reactedByMe = true)),
+            emoji = "😂",
+            wasAdded = false,
+        )
+        assertEquals(
+            listOf(
+                ReactionSummary("🔥", count = 1, reactedByMe = true),
+                ReactionSummary("😂", count = 1, reactedByMe = true),
+            ),
+            afterRemoveFailure,
+        )
+
+        // Single-emoji reconciliation updates only the matching emoji without clobbering concurrent toggles.
+        val reconciled = MessageActionPolicy.reconcileSingleEmojiReaction(
+            currentReactions = listOf(
+                ReactionSummary("👍", count = 1, reactedByMe = true),
+                ReactionSummary("❤️", count = 1, reactedByMe = true),
+            ),
+            emoji = "👍",
+            serverReactions = listOf(ReactionSummary("👍", count = 3, reactedByMe = true)),
+        )
+        assertEquals(
+            listOf(
+                ReactionSummary("👍", count = 3, reactedByMe = true),
+                ReactionSummary("❤️", count = 1, reactedByMe = true),
+            ),
+            reconciled,
+        )
+    }
+
+    @Test
+    fun mergeChannelMessagesAcceptsAuthoritativeTombstoneAndRefreshesReactionsOnEqualEdit() {
+        val editedMessage = ChannelChatMessage(
+            id = "m-edit",
+            channelId = "general",
+            senderId = "alice",
+            senderName = "Alice",
+            body = "updated body",
+            timestampLabel = "12:00",
+            isLocal = true,
+            seq = 10L,
+            timestampEpochMs = 1_700_000_000_000L,
+            editedAt = "2026-12-27T12:01:00Z",
+            reactions = listOf(ReactionSummary("👍", count = 1, reactedByMe = true)),
+        )
+
+        // 1. Equal editedAt history refresh updates reactions authoritatively (both additions and removals).
+        val refreshedHistory = editedMessage.copy(
+            reactions = listOf(
+                ReactionSummary("👍", count = 3, reactedByMe = true),
+                ReactionSummary("🎉", count = 1, reactedByMe = false),
+            ),
+        )
+        val mergedEqualEdit = ReadReceiptPolicy.mergeChannelMessages(
+            existing = listOf(editedMessage),
+            incoming = listOf(refreshedHistory),
+        )
+        assertEquals(1, mergedEqualEdit.size)
+        assertEquals(refreshedHistory.reactions, mergedEqualEdit[0].reactions)
+
+        val clearedReactions = editedMessage.copy(reactions = emptyList())
+        val mergedCleared = ReadReceiptPolicy.mergeChannelMessages(
+            existing = mergedEqualEdit,
+            incoming = listOf(clearedReactions),
+        )
+        assertTrue(mergedCleared[0].reactions.isEmpty())
+
+        // 2. Optimistic tombstone (even if a prior edited message was deleted) is cleanly replaced by authoritative server tombstone.
+        val optimisticTombstone = editedMessage.copy(
+            body = "",
+            editedAt = null,
+            reactions = emptyList(),
+            deletedAt = "2026-12-27T12:02:00Z",
+        )
+        val authoritativeTombstone = editedMessage.copy(
+            body = "",
+            editedAt = null,
+            reactions = emptyList(),
+            deletedAt = "2026-12-27T12:02:01.250Z",
+        )
+        val mergedTombstone = ReadReceiptPolicy.mergeChannelMessages(
+            existing = listOf(optimisticTombstone),
+            incoming = listOf(authoritativeTombstone),
+        )
+        assertEquals(1, mergedTombstone.size)
+        assertEquals("2026-12-27T12:02:01.250Z", mergedTombstone[0].deletedAt)
+        assertNull(mergedTombstone[0].editedAt)
+        assertTrue(mergedTombstone[0].reactions.isEmpty())
+    }
+
+    @Test
     fun motionTokensProvideCanonicalNormalCurvesAndDeterministicReducedMotionFallbacks() {
         assertEquals(MumboMotionTokenKind.entries.size, MumboMotionTokens.allSpecs.size)
         for (kind in MumboMotionTokenKind.entries) {

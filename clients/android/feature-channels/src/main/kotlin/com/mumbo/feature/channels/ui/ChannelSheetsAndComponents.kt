@@ -635,13 +635,12 @@ private fun FloatingTabSegment(
                     .size(0.dp)
                     .wrapContentSize(align = Alignment.TopStart, unbounded = true),
             ) {
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = badgeText != null,
                     enter = MumboMotionTokens.badgePopEnter(reducedMotion),
                     exit = MumboMotionTokens.badgePopExit(reducedMotion),
                 ) {
                     val displayedCount = if (unreadCount > 0) unreadCount else lastPositiveUnread
-                    val displayedBadgeText = ReadReceiptPolicy.formatUnreadBadge(displayedCount) ?: ""
                     Surface(
                         shape = CircleShape,
                         color = palette.unreadBadgeBackground,
@@ -664,17 +663,17 @@ private fun FloatingTabSegment(
                             ),
                         ) {
                             AnimatedContent(
-                                targetState = displayedBadgeText,
+                                targetState = displayedCount,
                                 transitionSpec = {
                                     MumboMotionTokens.numericCountContentTransform(
                                         reducedMotion = reducedMotion,
-                                        increasing = true,
+                                        increasing = targetState >= initialState,
                                     )
                                 },
                                 label = "floatingTabUnreadCount",
-                            ) { textValue ->
+                            ) { countValue ->
                                 Text(
-                                    text = textValue,
+                                    text = ReadReceiptPolicy.formatUnreadBadge(countValue) ?: "",
                                     color = palette.unreadBadgeContent,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
@@ -2983,7 +2982,12 @@ fun RoomChatPane(
     }
 
     val emojiTargetId = emojiPickerTargetMessageId
-    if (emojiTargetId != null && onToggleReaction != null) {
+    val emojiTargetMsg = emojiTargetId?.let { messagesById[it] }
+    if (emojiTargetId != null &&
+        emojiTargetMsg != null &&
+        emojiTargetMsg.deletedAt.isNullOrBlank() &&
+        onToggleReaction != null
+    ) {
         QuickReactionEmojiPickerDialog(
             isChinese = isChinese,
             onSelectEmoji = { emoji ->
@@ -3373,7 +3377,6 @@ private fun FloatingScrollToBottomButton(
             exit = MumboMotionTokens.badgePopExit(reducedMotion),
         ) {
             val displayedUnread = if (unreadCount > 0) unreadCount else lastPositiveUnread
-            val badgeText = ReadReceiptPolicy.formatUnreadBadge(displayedUnread) ?: ""
             Surface(
                 shape = CircleShape,
                 color = palette.unreadBadgeBackground,
@@ -3395,17 +3398,17 @@ private fun FloatingScrollToBottomButton(
                     ),
                 ) {
                     AnimatedContent(
-                        targetState = badgeText,
+                        targetState = displayedUnread,
                         transitionSpec = {
                             MumboMotionTokens.numericCountContentTransform(
                                 reducedMotion = reducedMotion,
-                                increasing = true,
+                                increasing = targetState >= initialState,
                             )
                         },
                         label = "scrollToBottomUnreadCount",
-                    ) { textValue ->
+                    ) { countValue ->
                         Text(
-                            text = textValue,
+                            text = ReadReceiptPolicy.formatUnreadBadge(countValue) ?: "",
                             color = palette.unreadBadgeContent,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,

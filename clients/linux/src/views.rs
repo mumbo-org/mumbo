@@ -20816,21 +20816,6 @@ fn execute_delete_message(ctx: &Rc<UiContext>, msg: ChannelMessage) {
         return;
     }
 
-    let is_deleting_edited =
-        ctx.editing_message.borrow().as_ref().is_some_and(|e| {
-            e.server_id.as_deref() == Some(server_msg_id.as_str()) || e.id == msg.id
-        });
-    if is_deleting_edited {
-        cancel_editing_message(ctx, false);
-    }
-    let is_deleting_replied =
-        ctx.replying_message.borrow().as_ref().is_some_and(|r| {
-            r.server_id.as_deref() == Some(server_msg_id.as_str()) || r.id == msg.id
-        });
-    if is_deleting_replied {
-        cancel_replying_message(ctx, false);
-    }
-
     let (previous, client, token, epoch, scope_gen, server_key, identity, next_snap) =
         match ctx.session.lock() {
             Ok(mut guard) => {
@@ -20856,6 +20841,20 @@ fn execute_delete_message(ctx: &Rc<UiContext>, msg: ChannelMessage) {
             }
             Err(_) => return,
         };
+    let is_deleting_edited =
+        ctx.editing_message.borrow().as_ref().is_some_and(|e| {
+            e.server_id.as_deref() == Some(server_msg_id.as_str()) || e.id == msg.id
+        });
+    if is_deleting_edited {
+        cancel_editing_message(ctx, false);
+    }
+    let is_deleting_replied =
+        ctx.replying_message.borrow().as_ref().is_some_and(|r| {
+            r.server_id.as_deref() == Some(server_msg_id.as_str()) || r.id == msg.id
+        });
+    if is_deleting_replied {
+        cancel_replying_message(ctx, false);
+    }
     apply_snapshot(ctx, next_snap);
 
     let ctx_cb = Rc::clone(ctx);
@@ -20909,8 +20908,11 @@ fn execute_delete_message(ctx: &Rc<UiContext>, msg: ChannelMessage) {
                         {
                             return;
                         }
-                        let _ = guard.rollback_local_delete(previous);
-                        Some(guard.snapshot())
+                        if guard.rollback_local_delete(previous) {
+                            Some(guard.snapshot())
+                        } else {
+                            None
+                        }
                     }
                     Err(_) => None,
                 };

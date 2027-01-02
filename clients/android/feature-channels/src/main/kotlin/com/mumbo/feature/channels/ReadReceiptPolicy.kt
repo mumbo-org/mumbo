@@ -806,6 +806,7 @@ object ReadReceiptPolicy {
     fun mergeChannelMessages(
         existing: List<ChannelChatMessage>,
         incoming: List<ChannelChatMessage>,
+        incomingHasAuthoritativeReactions: Boolean = true,
     ): List<ChannelChatMessage> {
         if (incoming.isEmpty()) return existing
         val result = existing.toMutableList()
@@ -821,11 +822,21 @@ object ReadReceiptPolicy {
                 // Prefer authoritative server record, and on equal id/seq prefer newer editedAt or newly set deletedAt.
                 val shouldReplace = shouldIncomingReplaceExisting(prev, candidate)
                 val merged = if (shouldReplace) {
+                    val isCandidateDeleted = !candidate.deletedAt.isNullOrBlank()
+                    val resolvedReactions = when {
+                        isCandidateDeleted -> emptyList()
+                        candidate.reactions.isNotEmpty() -> candidate.reactions
+                        !incomingHasAuthoritativeReactions -> prev.reactions
+                        prev.reactions.isNotEmpty() && candidate.editedAt != prev.editedAt -> prev.reactions
+                        else -> candidate.reactions
+                    }
                     candidate.copy(
                         isLocal = prev.isLocal || candidate.isLocal,
                         clientMsgId = candidate.clientMsgId.ifBlank { prev.clientMsgId },
                         timestampEpochMs = if (candidate.timestampEpochMs > 0L) candidate.timestampEpochMs else prev.timestampEpochMs,
                         timestampLabel = candidate.timestampLabel.ifBlank { prev.timestampLabel },
+                        replyToId = candidate.replyToId ?: prev.replyToId,
+                        reactions = resolvedReactions,
                         deliveryState = if (candidate.deliveryState == MessageDeliveryState.FAILED) {
                             candidate.deliveryState
                         } else {
@@ -836,6 +847,16 @@ object ReadReceiptPolicy {
                         } else {
                             null
                         },
+                    )
+                } else if (shouldMergeReactionsOnEqualEdit(prev, candidate)) {
+                    val resolvedReactions = if (!incomingHasAuthoritativeReactions && candidate.reactions.isEmpty()) {
+                        prev.reactions
+                    } else {
+                        candidate.reactions
+                    }
+                    prev.copy(
+                        replyToId = prev.replyToId ?: candidate.replyToId,
+                        reactions = resolvedReactions,
                     )
                 } else {
                     prev
@@ -856,6 +877,17 @@ object ReadReceiptPolicy {
         )
     }
 
+    private fun shouldMergeReactionsOnEqualEdit(
+        prev: ChannelChatMessage,
+        candidate: ChannelChatMessage,
+    ): Boolean {
+        if (prev.seq <= 0L || candidate.seq <= 0L) return false
+        if (!prev.deletedAt.isNullOrBlank() || !candidate.deletedAt.isNullOrBlank()) return false
+        val prevEdited = prev.editedAt?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val candEdited = candidate.editedAt?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        return compareIsoTimestamps(candEdited, prevEdited) == 0
+    }
+
     private fun shouldIncomingReplaceExisting(
         prev: ChannelChatMessage,
         candidate: ChannelChatMessage,
@@ -867,6 +899,9 @@ object ReadReceiptPolicy {
         val prevDeleted = !prev.deletedAt.isNullOrBlank()
         val candDeleted = !candidate.deletedAt.isNullOrBlank()
         if (candDeleted && !prevDeleted) return true
+        if (prevDeleted && candDeleted) {
+            return !candidate.deletedAt.orEmpty().startsWith("pending:")
+        }
         if (prevDeleted && !candDeleted) return false
 
         val prevEdited = prev.editedAt?.trim()?.takeIf { it.isNotEmpty() }

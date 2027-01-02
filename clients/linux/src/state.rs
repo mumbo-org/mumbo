@@ -25,8 +25,9 @@ use mumbo_core::{
     build_channel_tree, flatten_channel_tree, normalize_server_url, watermark_readers_by_message,
     AuthMeResponse, AuthRefreshRequest, AuthSessionRequest, AuthSessionResponse, Channel,
     ChannelNode, ChatMessage, CreateChannelRequest, FlatChannelEntry, JoinTokenRequest,
-    JoinTokenResponse, MessageFormat, MessageScope, PresenceParticipant, PublicStatusResponse,
-    ServerInfo, TypingTracker, TypingUpdatedEvent, TypingUpdatedPayload,
+    JoinTokenResponse, MessageFormat, MessageReactionsUpdatedPayload, MessageScope,
+    PresenceParticipant, PublicStatusResponse, ReactionSummary, ServerInfo, TypingTracker,
+    TypingUpdatedEvent, TypingUpdatedPayload,
 };
 use mumbo_voice::{
     clamp_bitrate_bps, formatted_dbfs, AudioDeviceInfo, AudioDeviceList,
@@ -1697,8 +1698,10 @@ pub struct ChannelMessage {
     pub attachment_ids: Vec<String>,
     pub mention_identities: Vec<String>,
     pub mention_all: bool,
+    pub reply_to_id: Option<String>,
     pub edited_at: Option<String>,
     pub deleted_at: Option<String>,
+    pub reactions: Vec<ReactionSummary>,
 }
 
 /// Returns `true` when advancing a read cursor from `(current_id, current_seq)` to
@@ -4076,6 +4079,7 @@ pub struct SessionSnapshot {
     pub admin_media_nodes: Vec<MediaNode>,
     pub can_edit_media_nodes: bool,
     pub channel_move_permissions: HashMap<String, bool>,
+    pub channel_manage_messages_permissions: HashMap<String, bool>,
     pub participant_avatar_urls: HashMap<String, Option<String>>,
     pub can_moderate_participants: bool,
     pub search_query: String,
@@ -4245,6 +4249,25 @@ impl SessionSnapshot {
             .unwrap_or(false)
     }
 
+    /// Returns whether the caller holds `manage_messages` ACL permission on `channel_id`
+    /// (`false` when omitted by older servers).
+    pub fn channel_can_manage_messages(&self, channel_id: &str) -> bool {
+        let id = channel_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        self.channel_manage_messages_permissions
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| {
+                self.flat_channels
+                    .iter()
+                    .find(|entry| entry.channel.id == id)
+                    .and_then(|entry| entry.channel.my_permissions.as_ref())
+                    .is_some_and(|p| p.manage_messages)
+            })
+    }
+
     /// Returns the optional avatar URL for `identity` (`None` until served).
     pub fn participant_avatar_url(&self, identity: &str) -> Option<&str> {
         self.participant_avatar_urls
@@ -4358,7 +4381,7 @@ impl SessionSnapshot {
             recipient_identity: msg.direct_peer.clone(),
             body: msg.body.clone(),
             format: MessageFormat::Plain,
-            reply_to_id: None,
+            reply_to_id: msg.reply_to_id.clone(),
             tree_root_id: None,
             attachment_ids: msg.attachment_ids.clone(),
             mention_identities: msg.mention_identities.clone(),
@@ -4366,7 +4389,7 @@ impl SessionSnapshot {
             created_at: msg.timestamp_label.clone(),
             edited_at: msg.edited_at.clone(),
             deleted_at: msg.deleted_at.clone(),
-            reactions: Vec::new(),
+            reactions: msg.reactions.clone(),
         })
     }
 
@@ -4854,6 +4877,19 @@ impl SessionSnapshot {
     }
 }
 
+/// Generation-stamped token representing one optimistic local reaction toggle,
+/// used to ignore stale out-of-order HTTP responses and roll back only the failed
+/// emoji without clobbering concurrent toggles or SSE updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalReactionMutation {
+    pub is_direct: bool,
+    pub target_id: String,
+    pub message_id: String,
+    pub emoji: String,
+    pub adding: bool,
+    pub seq: u64,
+}
+
 /// Session state manager shared by headless tests and the GTK4 UI.
 pub struct MumboSessionState {
     voice: Box<dyn VoiceTransport>,
@@ -4923,6 +4959,10 @@ pub struct MumboSessionState {
     active_join_token_refresh_retry_after_ms: Option<i64>,
     messages_by_channel: HashMap<String, Vec<ChannelMessage>>,
     next_message_id: u64,
+    reaction_mutation_seq: u64,
+    /// Per-`(is_direct, target_id, message_id, emoji)` in-flight optimistic toggle state:
+    /// `(latest_seq, baseline_reacted_by_me)`.
+    reaction_emoji_in_flight: HashMap<(bool, String, String, String), (u64, bool)>,
     /// Active LiveKit join JWT held strictly in memory for authenticated
     /// attachment/message API calls. Never logged, persisted, or included in
     /// snapshots or cache keys.
@@ -5102,6 +5142,8 @@ impl MumboSessionState {
             active_join_token_refresh_retry_after_ms: None,
             messages_by_channel: HashMap::new(),
             next_message_id: 1,
+            reaction_mutation_seq: 0,
+            reaction_emoji_in_flight: HashMap::new(),
             active_join_token: None,
             active_join_token_identity: None,
             credential_store: cred_init.store,
@@ -5317,6 +5359,20 @@ impl MumboSessionState {
             .get(channel_id)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// Returns whether the caller holds `manage_messages` ACL permission on `channel_id`
+    /// (`false` when omitted by older servers).
+    pub fn channel_can_manage_messages(&self, channel_id: &str) -> bool {
+        let id = channel_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        self.channels
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.my_permissions.as_ref())
+            .is_some_and(|p| p.manage_messages)
     }
 
     /// Stores an optional avatar URL slot for `identity` (`None` by default).
@@ -5876,6 +5932,8 @@ impl MumboSessionState {
     /// Clears all DM inbox/thread/focus/mention state on disconnect or server switch.
     pub fn clear_direct_and_mention_state(&mut self) {
         self.direct_messages_by_peer.clear();
+        self.reaction_emoji_in_flight
+            .retain(|(is_direct, _, _, _), _| !*is_direct);
         self.direct_conversations.clear();
         self.direct_conversations_mutation_generation = self
             .direct_conversations_mutation_generation
@@ -6023,6 +6081,16 @@ impl MumboSessionState {
         dto: &MessageDto,
         increment_unread_if_background: bool,
     ) -> bool {
+        self.upsert_direct_message_inner(peer_identity, dto, increment_unread_if_background, true)
+    }
+
+    fn upsert_direct_message_inner(
+        &mut self,
+        peer_identity: &str,
+        dto: &MessageDto,
+        increment_unread_if_background: bool,
+        incoming_has_authoritative_reactions: bool,
+    ) -> bool {
         let peer = peer_identity.trim();
         let server_id = dto.id.trim();
         if peer.is_empty() || server_id.is_empty() {
@@ -6069,24 +6137,71 @@ impl MumboSessionState {
                     updated = true;
                 }
             }
-            if existing.body != dto.body {
-                existing.body = dto.body.clone();
+            let existing_confirmed_deleted = existing
+                .deleted_at
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty() && d != "pending");
+            let effective_deleted_at = if dto.deleted_at.is_some() {
+                dto.deleted_at.clone()
+            } else if existing_confirmed_deleted {
+                existing.deleted_at.clone()
+            } else {
+                None
+            };
+            let is_deleted = effective_deleted_at.is_some();
+            let next_body = if is_deleted {
+                String::new()
+            } else {
+                dto.body.clone()
+            };
+            let next_attachments = if is_deleted {
+                Vec::new()
+            } else {
+                valid_attachments
+            };
+            let next_mentions = if is_deleted {
+                Vec::new()
+            } else {
+                dto.mention_identities.clone()
+            };
+            let next_edited_at = if is_deleted {
+                None
+            } else {
+                dto.edited_at.clone()
+            };
+            let next_reactions = if is_deleted {
+                Vec::new()
+            } else if !incoming_has_authoritative_reactions && dto.reactions.is_empty() {
+                existing.reactions.clone()
+            } else {
+                dto.reactions.clone()
+            };
+            if existing.body != next_body {
+                existing.body = next_body;
                 updated = true;
             }
-            if existing.attachment_ids != valid_attachments {
-                existing.attachment_ids = valid_attachments;
+            if existing.attachment_ids != next_attachments {
+                existing.attachment_ids = next_attachments;
                 updated = true;
             }
-            if existing.mention_identities != dto.mention_identities {
-                existing.mention_identities = dto.mention_identities.clone();
+            if existing.mention_identities != next_mentions {
+                existing.mention_identities = next_mentions;
                 updated = true;
             }
-            if existing.edited_at != dto.edited_at {
-                existing.edited_at = dto.edited_at.clone();
+            if existing.reply_to_id != dto.reply_to_id {
+                existing.reply_to_id = dto.reply_to_id.clone();
                 updated = true;
             }
-            if existing.deleted_at != dto.deleted_at {
-                existing.deleted_at = dto.deleted_at.clone();
+            if existing.edited_at != next_edited_at {
+                existing.edited_at = next_edited_at;
+                updated = true;
+            }
+            if existing.deleted_at != effective_deleted_at {
+                existing.deleted_at = effective_deleted_at;
+                updated = true;
+            }
+            if existing.reactions != next_reactions {
+                existing.reactions = next_reactions;
                 updated = true;
             }
             existing.mention_all = false;
@@ -6102,6 +6217,7 @@ impl MumboSessionState {
 
         let id = self.next_message_id;
         self.next_message_id = self.next_message_id.wrapping_add(1);
+        let is_deleted = dto.deleted_at.is_some();
         let msg = ChannelMessage {
             id,
             server_id: Some(server_id.to_string()),
@@ -6110,17 +6226,35 @@ impl MumboSessionState {
             channel_id: String::new(),
             sender_identity: dto.sender_identity.clone(),
             sender_display_name: display_name,
-            body: dto.body.clone(),
+            body: if is_deleted {
+                String::new()
+            } else {
+                dto.body.clone()
+            },
             timestamp_label: ts_label,
             is_local,
             is_system: false,
             is_direct: true,
             direct_peer: Some(peer.to_string()),
-            attachment_ids: valid_attachments,
-            mention_identities: dto.mention_identities.clone(),
+            attachment_ids: if is_deleted {
+                Vec::new()
+            } else {
+                valid_attachments
+            },
+            mention_identities: if is_deleted {
+                Vec::new()
+            } else {
+                dto.mention_identities.clone()
+            },
             mention_all: false,
+            reply_to_id: dto.reply_to_id.clone(),
             edited_at: dto.edited_at.clone(),
             deleted_at: dto.deleted_at.clone(),
+            reactions: if is_deleted {
+                Vec::new()
+            } else {
+                dto.reactions.clone()
+            },
         };
         if let Some(new_seq) = seq {
             let insert_at = messages
@@ -6171,6 +6305,26 @@ impl MumboSessionState {
         mention_identities: Vec<String>,
         client_msg_id: Option<String>,
     ) -> Option<ChannelMessage> {
+        self.send_local_direct_message_with_reply(
+            peer_identity,
+            body,
+            attachment_ids,
+            mention_identities,
+            client_msg_id,
+            None,
+        )
+    }
+
+    /// Sends an optimistic local 1:1 DM with optional `reply_to_id`.
+    pub fn send_local_direct_message_with_reply(
+        &mut self,
+        peer_identity: &str,
+        body: impl Into<String>,
+        attachment_ids: Vec<String>,
+        mention_identities: Vec<String>,
+        client_msg_id: Option<String>,
+        reply_to_id: Option<String>,
+    ) -> Option<ChannelMessage> {
         let peer = peer_identity.trim();
         let text = body.into();
         let trimmed = text.trim();
@@ -6204,8 +6358,12 @@ impl MumboSessionState {
             attachment_ids: valid_attachments,
             mention_identities,
             mention_all: false,
+            reply_to_id: reply_to_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         };
         self.direct_messages_by_peer
             .entry(peer.to_string())
@@ -7173,6 +7331,7 @@ impl MumboSessionState {
         self.remote_user_effects.clear();
         self.clear_read_receipt_state();
         self.clear_direct_and_mention_state();
+        self.reaction_emoji_in_flight.clear();
         self.typing_tracker.clear_all();
         self.active_auth_summary = None;
         self.direct_message_requires_account = false;
@@ -7685,6 +7844,16 @@ impl MumboSessionState {
         dto: &MessageDto,
         increment_unread_if_background: bool,
     ) -> bool {
+        self.upsert_server_message_inner(channel_id, dto, increment_unread_if_background, true)
+    }
+
+    fn upsert_server_message_inner(
+        &mut self,
+        channel_id: &str,
+        dto: &MessageDto,
+        increment_unread_if_background: bool,
+        incoming_has_authoritative_reactions: bool,
+    ) -> bool {
         let ch = channel_id.trim();
         let server_id = dto.id.trim();
         if ch.is_empty() || server_id.is_empty() {
@@ -7737,32 +7906,80 @@ impl MumboSessionState {
                     updated = true;
                 }
             }
-            if existing.body != dto.body {
-                existing.body = dto.body.clone();
+            let existing_confirmed_deleted = existing
+                .deleted_at
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty() && d != "pending");
+            let effective_deleted_at = if dto.deleted_at.is_some() {
+                dto.deleted_at.clone()
+            } else if existing_confirmed_deleted {
+                existing.deleted_at.clone()
+            } else {
+                None
+            };
+            let is_deleted = effective_deleted_at.is_some();
+            let next_body = if is_deleted {
+                String::new()
+            } else {
+                dto.body.clone()
+            };
+            let next_attachments = if is_deleted {
+                Vec::new()
+            } else {
+                valid_attachments
+            };
+            let next_mentions = if is_deleted {
+                Vec::new()
+            } else {
+                dto.mention_identities.clone()
+            };
+            let next_mention_all = !is_deleted && dto.mention_all;
+            let next_edited_at = if is_deleted {
+                None
+            } else {
+                dto.edited_at.clone()
+            };
+            let next_reactions = if is_deleted {
+                Vec::new()
+            } else if !incoming_has_authoritative_reactions && dto.reactions.is_empty() {
+                existing.reactions.clone()
+            } else {
+                dto.reactions.clone()
+            };
+            if existing.body != next_body {
+                existing.body = next_body;
                 updated = true;
             }
-            if existing.attachment_ids != valid_attachments {
-                existing.attachment_ids = valid_attachments;
+            if existing.attachment_ids != next_attachments {
+                existing.attachment_ids = next_attachments;
                 updated = true;
             }
             if existing.sender_display_name != display_name {
                 existing.sender_display_name = display_name;
                 updated = true;
             }
-            if existing.mention_identities != dto.mention_identities {
-                existing.mention_identities = dto.mention_identities.clone();
+            if existing.mention_identities != next_mentions {
+                existing.mention_identities = next_mentions;
                 updated = true;
             }
-            if existing.mention_all != dto.mention_all {
-                existing.mention_all = dto.mention_all;
+            if existing.mention_all != next_mention_all {
+                existing.mention_all = next_mention_all;
                 updated = true;
             }
-            if existing.edited_at != dto.edited_at {
-                existing.edited_at = dto.edited_at.clone();
+            if existing.reply_to_id != dto.reply_to_id {
+                existing.reply_to_id = dto.reply_to_id.clone();
                 updated = true;
             }
-            if existing.deleted_at != dto.deleted_at {
-                existing.deleted_at = dto.deleted_at.clone();
+            if existing.edited_at != next_edited_at {
+                existing.edited_at = next_edited_at;
+                updated = true;
+            }
+            if existing.deleted_at != effective_deleted_at {
+                existing.deleted_at = effective_deleted_at;
+                updated = true;
+            }
+            if existing.reactions != next_reactions {
+                existing.reactions = next_reactions;
                 updated = true;
             }
             return updated;
@@ -7770,6 +7987,7 @@ impl MumboSessionState {
 
         let id = self.next_message_id;
         self.next_message_id = self.next_message_id.wrapping_add(1);
+        let is_deleted = dto.deleted_at.is_some();
         let msg = ChannelMessage {
             id,
             server_id: Some(server_id.to_string()),
@@ -7778,17 +7996,35 @@ impl MumboSessionState {
             channel_id: ch.to_string(),
             sender_identity: dto.sender_identity.clone(),
             sender_display_name: display_name.clone(),
-            body: dto.body.clone(),
+            body: if is_deleted {
+                String::new()
+            } else {
+                dto.body.clone()
+            },
             timestamp_label: ts_label,
             is_local,
             is_system: false,
             is_direct: false,
             direct_peer: None,
-            attachment_ids: valid_attachments,
-            mention_identities: dto.mention_identities.clone(),
-            mention_all: dto.mention_all,
+            attachment_ids: if is_deleted {
+                Vec::new()
+            } else {
+                valid_attachments
+            },
+            mention_identities: if is_deleted {
+                Vec::new()
+            } else {
+                dto.mention_identities.clone()
+            },
+            mention_all: !is_deleted && dto.mention_all,
+            reply_to_id: dto.reply_to_id.clone(),
             edited_at: dto.edited_at.clone(),
             deleted_at: dto.deleted_at.clone(),
+            reactions: if is_deleted {
+                Vec::new()
+            } else {
+                dto.reactions.clone()
+            },
         };
         if let Some(new_seq) = seq {
             let insert_at = messages
@@ -9833,8 +10069,10 @@ impl MumboSessionState {
             attachment_ids: Vec::new(),
             mention_identities: Vec::new(),
             mention_all: false,
+            reply_to_id: None,
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         });
     }
 
@@ -9892,6 +10130,29 @@ impl MumboSessionState {
         mention_all: bool,
         client_msg_id: Option<String>,
     ) -> Option<ChannelMessage> {
+        self.send_local_message_with_reply(
+            channel_id,
+            body,
+            attachment_ids,
+            mention_identities,
+            mention_all,
+            client_msg_id,
+            None,
+        )
+    }
+
+    /// Sends an optimistic local channel message with optional `reply_to_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_local_message_with_reply(
+        &mut self,
+        channel_id: &str,
+        body: impl Into<String>,
+        attachment_ids: Vec<String>,
+        mention_identities: Vec<String>,
+        mention_all: bool,
+        client_msg_id: Option<String>,
+        reply_to_id: Option<String>,
+    ) -> Option<ChannelMessage> {
         let text = body.into();
         let trimmed = text.trim();
         let valid_attachments: Vec<String> = attachment_ids
@@ -9924,8 +10185,12 @@ impl MumboSessionState {
             attachment_ids: valid_attachments,
             mention_identities,
             mention_all,
+            reply_to_id: reply_to_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         };
         self.messages_by_channel
             .entry(channel_id.to_string())
@@ -10066,6 +10331,459 @@ impl MumboSessionState {
         }
         self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
         true
+    }
+
+    /// Optimistically toggles `emoji` on a persisted channel or DM message,
+    /// returning a generation-stamped [`LocalReactionMutation`] for API dispatch,
+    /// single-emoji reconciliation, and baseline-accurate rollback.
+    pub fn begin_local_reaction_toggle(
+        &mut self,
+        is_direct: bool,
+        target_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Option<LocalReactionMutation> {
+        let target = target_id.trim();
+        let msg_id = message_id.trim();
+        let trimmed_emoji = emoji.trim();
+        if target.is_empty()
+            || msg_id.is_empty()
+            || trimmed_emoji.is_empty()
+            || trimmed_emoji.len() > crate::api::MAX_REACTION_EMOJI_BYTES
+        {
+            return None;
+        }
+        let list = if is_direct {
+            self.direct_messages_by_peer.get_mut(target)?
+        } else {
+            self.messages_by_channel.get_mut(target)?
+        };
+        let msg = list
+            .iter_mut()
+            .find(|m| m.server_id.as_deref() == Some(msg_id))?;
+        if msg.is_system || msg.deleted_at.is_some() {
+            return None;
+        }
+
+        let pre_toggle_reacted_by_me = msg
+            .reactions
+            .iter()
+            .find(|r| r.emoji == trimmed_emoji)
+            .is_some_and(|r| r.reacted_by_me);
+
+        let adding = if let Some(pos) = msg.reactions.iter().position(|r| r.emoji == trimmed_emoji)
+        {
+            if msg.reactions[pos].reacted_by_me {
+                if msg.reactions[pos].count <= 1 {
+                    msg.reactions.remove(pos);
+                } else {
+                    msg.reactions[pos].count -= 1;
+                    msg.reactions[pos].reacted_by_me = false;
+                }
+                false
+            } else {
+                msg.reactions[pos].count = msg.reactions[pos].count.saturating_add(1);
+                msg.reactions[pos].reacted_by_me = true;
+                true
+            }
+        } else {
+            if msg.reactions.len() >= 20 {
+                return None;
+            }
+            msg.reactions.push(ReactionSummary {
+                emoji: trimmed_emoji.to_string(),
+                count: 1,
+                reacted_by_me: true,
+            });
+            true
+        };
+        self.reaction_mutation_seq = self.reaction_mutation_seq.wrapping_add(1);
+        let seq = self.reaction_mutation_seq;
+        let target_owned = target.to_string();
+        let msg_owned = msg_id.to_string();
+        let emoji_owned = trimmed_emoji.to_string();
+        let emoji_key = (
+            is_direct,
+            target_owned.clone(),
+            msg_owned.clone(),
+            emoji_owned.clone(),
+        );
+        self.reaction_emoji_in_flight
+            .entry(emoji_key)
+            .and_modify(|(latest_seq, _baseline)| {
+                *latest_seq = seq;
+            })
+            .or_insert((seq, pre_toggle_reacted_by_me));
+        self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+        Some(LocalReactionMutation {
+            is_direct,
+            target_id: target_owned,
+            message_id: msg_owned,
+            emoji: emoji_owned,
+            adding,
+            seq,
+        })
+    }
+
+    /// Reconciles server-authoritative reaction summaries returned by `PUT`/`DELETE`
+    /// strictly for `mutation.emoji`, never overwriting concurrent toggles on other
+    /// emojis or interleaved SSE updates.
+    ///
+    /// - If a newer toggle for the same `(message_id, emoji)` is still in flight,
+    ///   this confirmed response updates the in-flight `baseline_reacted_by_me` truth
+    ///   without clobbering the newer optimistic UI state.
+    /// - When this response matches the latest in-flight `seq`, the in-flight record
+    ///   is cleared and `mutation.emoji` is reconciled in place.
+    pub fn confirm_local_reaction(
+        &mut self,
+        mutation: &LocalReactionMutation,
+        reactions: Vec<ReactionSummary>,
+    ) -> bool {
+        let emoji_key = (
+            mutation.is_direct,
+            mutation.target_id.clone(),
+            mutation.message_id.clone(),
+            mutation.emoji.clone(),
+        );
+        let server_entry = reactions.into_iter().find(|r| r.emoji == mutation.emoji);
+        let confirmed_reacted_by_me = server_entry.as_ref().is_some_and(|r| r.reacted_by_me);
+
+        match self.reaction_emoji_in_flight.get_mut(&emoji_key) {
+            Some((latest_seq, baseline)) if *latest_seq > mutation.seq => {
+                // Earlier toggle succeeded while a newer toggle on the same emoji is
+                // still in flight: advance baseline truth, keep newer optimistic UI.
+                *baseline = confirmed_reacted_by_me;
+                return false;
+            }
+            Some((latest_seq, _)) if *latest_seq == mutation.seq => {
+                self.reaction_emoji_in_flight.remove(&emoji_key);
+            }
+            _ => {
+                return false;
+            }
+        }
+
+        let list = if mutation.is_direct {
+            self.direct_messages_by_peer.get_mut(&mutation.target_id)
+        } else {
+            self.messages_by_channel.get_mut(&mutation.target_id)
+        };
+        let Some(msg) = list.and_then(|l| {
+            l.iter_mut()
+                .find(|m| m.server_id.as_deref() == Some(mutation.message_id.as_str()))
+        }) else {
+            return false;
+        };
+        if msg.deleted_at.is_some() {
+            return false;
+        }
+
+        // Always reconcile strictly `mutation.emoji` so in-flight toggles on other
+        // emojis and interleaved SSE reactions from other participants are preserved.
+        let changed = match (
+            msg.reactions.iter().position(|r| r.emoji == mutation.emoji),
+            server_entry,
+        ) {
+            (Some(pos), Some(auth)) => {
+                if msg.reactions[pos] != auth {
+                    msg.reactions[pos] = auth;
+                    true
+                } else {
+                    false
+                }
+            }
+            (Some(pos), None) => {
+                msg.reactions.remove(pos);
+                true
+            }
+            (None, Some(auth)) => {
+                msg.reactions.push(auth);
+                true
+            }
+            (None, None) => false,
+        };
+        if changed {
+            self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Restores `mutation.emoji` to its recorded pre-flight `baseline_reacted_by_me`
+    /// truth when the latest in-flight request for `(message_id, emoji)` fails,
+    /// preventing ghost reactions on rapid double-click failures while preserving
+    /// concurrent other-emoji toggles, interleaved SSE counts, and deleted tombstones.
+    pub fn rollback_local_reaction(&mut self, mutation: &LocalReactionMutation) -> bool {
+        let emoji_key = (
+            mutation.is_direct,
+            mutation.target_id.clone(),
+            mutation.message_id.clone(),
+            mutation.emoji.clone(),
+        );
+        let baseline_reacted_by_me = match self.reaction_emoji_in_flight.get(&emoji_key).copied() {
+            Some((latest_seq, _)) if latest_seq > mutation.seq => {
+                return false;
+            }
+            Some((latest_seq, baseline)) if latest_seq == mutation.seq => {
+                self.reaction_emoji_in_flight.remove(&emoji_key);
+                baseline
+            }
+            _ => {
+                return false;
+            }
+        };
+
+        let list = if mutation.is_direct {
+            self.direct_messages_by_peer.get_mut(&mutation.target_id)
+        } else {
+            self.messages_by_channel.get_mut(&mutation.target_id)
+        };
+        let Some(msg) = list.and_then(|l| {
+            l.iter_mut()
+                .find(|m| m.server_id.as_deref() == Some(mutation.message_id.as_str()))
+        }) else {
+            return false;
+        };
+        if msg.is_system || msg.deleted_at.is_some() {
+            return false;
+        }
+
+        let changed = if !baseline_reacted_by_me {
+            if let Some(pos) = msg.reactions.iter().position(|r| r.emoji == mutation.emoji) {
+                if msg.reactions[pos].reacted_by_me {
+                    if msg.reactions[pos].count <= 1 {
+                        msg.reactions.remove(pos);
+                    } else {
+                        msg.reactions[pos].count -= 1;
+                        msg.reactions[pos].reacted_by_me = false;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else if let Some(pos) = msg.reactions.iter().position(|r| r.emoji == mutation.emoji) {
+            if !msg.reactions[pos].reacted_by_me {
+                msg.reactions[pos].count = msg.reactions[pos].count.saturating_add(1);
+                msg.reactions[pos].reacted_by_me = true;
+                true
+            } else {
+                false
+            }
+        } else if msg.reactions.len() < 20 {
+            msg.reactions.push(ReactionSummary {
+                emoji: mutation.emoji.clone(),
+                count: 1,
+                reacted_by_me: true,
+            });
+            true
+        } else {
+            false
+        };
+
+        if changed {
+            self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Optimistically tombstones an eligible channel or DM message, returning
+    /// its exact previous snapshot for rollback on `DELETE` failure.
+    pub fn begin_local_delete(
+        &mut self,
+        is_direct: bool,
+        target_id: &str,
+        message_id: &str,
+    ) -> Option<ChannelMessage> {
+        let target = target_id.trim();
+        let msg_id = message_id.trim();
+        if target.is_empty() || msg_id.is_empty() {
+            return None;
+        }
+        let local_id = self
+            .local_identity()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let can_manage = !is_direct && self.channel_can_manage_messages(target);
+        let list = if is_direct {
+            self.direct_messages_by_peer.get_mut(target)?
+        } else {
+            self.messages_by_channel.get_mut(target)?
+        };
+        let msg = list
+            .iter_mut()
+            .find(|m| m.server_id.as_deref() == Some(msg_id))?;
+        if msg.is_system || msg.deleted_at.is_some() {
+            return None;
+        }
+        let is_author = msg.sender_identity.trim() == local_id;
+        if is_direct {
+            if !is_author {
+                return None;
+            }
+        } else if !is_author && !can_manage {
+            return None;
+        }
+        let previous = msg.clone();
+        msg.body.clear();
+        msg.attachment_ids.clear();
+        msg.mention_identities.clear();
+        msg.mention_all = false;
+        msg.reactions.clear();
+        msg.edited_at = None;
+        msg.deleted_at = Some("pending".to_string());
+        let cloned = msg.clone();
+        if is_direct {
+            self.direct_conversations_mutation_generation = self
+                .direct_conversations_mutation_generation
+                .wrapping_add(1);
+            self.refresh_direct_conversation_preview_if_latest(target, &cloned);
+        }
+        self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+        Some(previous)
+    }
+
+    /// Reconciles the server-authoritative tombstone returned by `DELETE`.
+    pub fn confirm_local_delete(
+        &mut self,
+        is_direct: bool,
+        target_id: &str,
+        dto: &MessageDto,
+    ) -> bool {
+        self.confirm_local_edit(is_direct, target_id, dto)
+    }
+
+    /// Restores the exact message snapshot captured by [`Self::begin_local_delete`]
+    /// only while the tombstone is still locally `"pending"` (never resurrecting a
+    /// message whose real RFC3339 `deleted_at` was already confirmed via SSE).
+    pub fn rollback_local_delete(&mut self, previous: ChannelMessage) -> bool {
+        let is_direct = previous.is_direct;
+        let peer_owned = previous.direct_peer.clone();
+        let target_key = if is_direct {
+            peer_owned.as_deref().unwrap_or("")
+        } else {
+            previous.channel_id.as_str()
+        };
+        if target_key.trim().is_empty() {
+            return false;
+        }
+        let list = if is_direct {
+            self.direct_messages_by_peer.get_mut(target_key)
+        } else {
+            self.messages_by_channel.get_mut(target_key)
+        };
+        let Some(list) = list else {
+            return false;
+        };
+        let Some(slot) = list.iter_mut().find(|m| {
+            (previous.server_id.is_some() && m.server_id == previous.server_id)
+                || m.id == previous.id
+        }) else {
+            return false;
+        };
+        if slot.deleted_at.as_deref() != Some("pending") {
+            return false;
+        }
+        *slot = previous.clone();
+        if is_direct {
+            self.direct_conversations_mutation_generation = self
+                .direct_conversations_mutation_generation
+                .wrapping_add(1);
+            self.refresh_direct_conversation_preview_if_latest(target_key, &previous);
+        }
+        self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+        true
+    }
+
+    /// Applies a `message_reactions_updated` SSE event in place while preserving
+    /// the viewer's `reacted_by_me` flag when another participant reacted, and
+    /// enforcing fail-closed bidirectional participant isolation for DMs.
+    fn apply_reaction_sse_event(&mut self, reaction: &MessageReactionsUpdatedPayload) -> bool {
+        let msg_id = reaction.message_id.trim();
+        let emoji = reaction.emoji.trim();
+        let actor = reaction.actor.trim();
+        if msg_id.is_empty() || emoji.is_empty() || actor.is_empty() {
+            return false;
+        }
+        let local_id = self
+            .local_identity()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let is_self_actor = local_id.as_deref() == Some(actor);
+
+        let list = if reaction.scope == "direct" {
+            let Some(local) = local_id.as_deref() else {
+                return false;
+            };
+            let peer_opt = reaction
+                .peer_identity
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let peer = if actor == local {
+                match peer_opt {
+                    Some(p) if p != local => p,
+                    _ => return false,
+                }
+            } else if peer_opt == Some(local) {
+                actor
+            } else {
+                return false;
+            };
+            self.direct_messages_by_peer.get_mut(peer)
+        } else if reaction.scope == "channel" || reaction.scope == "tree" {
+            let Some(ch) = reaction
+                .channel_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return false;
+            };
+            self.messages_by_channel.get_mut(ch)
+        } else {
+            return false;
+        };
+
+        let Some(msg) = list.and_then(|l| {
+            l.iter_mut()
+                .find(|m| m.server_id.as_deref() == Some(msg_id))
+        }) else {
+            return false;
+        };
+        if msg.is_system || msg.deleted_at.is_some() {
+            return false;
+        }
+
+        let changed = if reaction.count == 0 {
+            let before = msg.reactions.len();
+            msg.reactions.retain(|r| r.emoji != emoji);
+            msg.reactions.len() != before
+        } else if let Some(entry) = msg.reactions.iter_mut().find(|r| r.emoji == emoji) {
+            let next_me = if is_self_actor {
+                reaction.action == "added"
+            } else {
+                entry.reacted_by_me
+            };
+            let did_change = entry.count != reaction.count || entry.reacted_by_me != next_me;
+            entry.count = reaction.count;
+            entry.reacted_by_me = next_me;
+            did_change
+        } else {
+            msg.reactions.push(ReactionSummary {
+                emoji: emoji.to_string(),
+                count: reaction.count,
+                reacted_by_me: is_self_actor && reaction.action == "added",
+            });
+            true
+        };
+        if changed {
+            self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
+        }
+        changed
     }
 
     /// Returns the active join JWT held strictly in memory (never logged/persisted).
@@ -11015,6 +11733,7 @@ impl MumboSessionState {
         self.switch_started_at = None;
         self.is_connected = true;
         self.messages_by_channel.clear();
+        self.reaction_emoji_in_flight.clear();
         self.pending_attachments.clear();
         self.attachment_metadata.clear();
         self.channel_move_permissions.clear();
@@ -11372,13 +12091,18 @@ impl MumboSessionState {
                 }
                 let local_id = self.local_identity().unwrap_or("").to_string();
                 let cleared_typing = self.typing_tracker.clear_on_message(&core_msg, &local_id);
-                let changed = self.upsert_server_message(channel_id, message, true);
+                let changed = self.upsert_server_message_inner(channel_id, message, true, false);
                 if changed {
                     self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
                 }
                 changed || cleared_typing
             }
             DecodedSseEvent::MessageUpdated {
+                channel_id,
+                message,
+                ..
+            }
+            | DecodedSseEvent::MessageDeleted {
                 channel_id,
                 message,
                 ..
@@ -11392,7 +12116,7 @@ impl MumboSessionState {
                 {
                     return false;
                 }
-                let changed = self.upsert_server_message(channel_id, message, false);
+                let changed = self.upsert_server_message_inner(channel_id, message, false, false);
                 if changed {
                     self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
                 }
@@ -11428,13 +12152,14 @@ impl MumboSessionState {
                     .typing_tracker
                     .clear_on_message(&event.message, &local_id);
                 let dto = MessageDto::from_core_chat_message(&event.message);
-                let changed = self.upsert_direct_message(peer_id, &dto, true);
+                let changed = self.upsert_direct_message_inner(peer_id, &dto, true, false);
                 if changed {
                     self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
                 }
                 changed || cleared_typing
             }
-            DecodedSseEvent::DirectMessageUpdated { event } => {
+            DecodedSseEvent::DirectMessageUpdated { event }
+            | DecodedSseEvent::DirectMessageDeleted { event } => {
                 // Fail-closed bidirectional participant isolation with zero logging.
                 let Some(local_id) = self.local_identity().map(str::to_string) else {
                     return false;
@@ -11462,11 +12187,14 @@ impl MumboSessionState {
                 };
                 let mut dto = MessageDto::from_core_chat_message(&event.message);
                 dto.mention_all = false;
-                let changed = self.upsert_direct_message(peer_id, &dto, false);
+                let changed = self.upsert_direct_message_inner(peer_id, &dto, false, false);
                 if changed {
                     self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
                 }
                 changed
+            }
+            DecodedSseEvent::MessageReactionsUpdated { reaction, .. } => {
+                self.apply_reaction_sse_event(reaction)
             }
             DecodedSseEvent::TypingUpdated { event } => {
                 self.apply_typing_event_at(event, now_epoch_ms())
@@ -12382,6 +13110,7 @@ impl MumboSessionState {
         self.live_config_by_channel.clear();
         self.stream_audio_overrides.clear();
         self.messages_by_channel.clear();
+        self.reaction_emoji_in_flight.clear();
         self.pending_attachments.clear();
         self.attachment_metadata.clear();
         self.apply_channels(Vec::new());
@@ -12655,6 +13384,15 @@ impl MumboSessionState {
             admin_media_nodes: self.admin_media_nodes.clone(),
             can_edit_media_nodes: self.admin_bearer_token.is_some(),
             channel_move_permissions: self.channel_move_permissions.clone(),
+            channel_manage_messages_permissions: self
+                .channels
+                .iter()
+                .filter_map(|c| {
+                    c.my_permissions
+                        .as_ref()
+                        .map(|p| (c.id.clone(), p.manage_messages))
+                })
+                .collect(),
             participant_avatar_urls: self.participant_avatar_urls.clone(),
             can_moderate_participants: self.can_moderate_participants,
             search_query: self.search_query.clone(),
@@ -15368,6 +16106,7 @@ mod tests {
             created_at: "2026-12-25T01:00:00Z".to_string(),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         };
         assert!(session.apply_sse_event(&DecodedSseEvent::MessageCreated {
             id: 1,
@@ -15402,6 +16141,7 @@ mod tests {
             created_at: "2026-12-25T01:01:00Z".to_string(),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         };
         assert!(session.apply_sse_event(&DecodedSseEvent::MessageCreated {
             id: 2,
@@ -15702,6 +16442,7 @@ mod tests {
                         created_at: "2026-12-26T09:00:00Z".to_string(),
                         edited_at: None,
                         deleted_at: None,
+                        reactions: Vec::new(),
                     },
                     MessageDto {
                         id: "m2".to_string(),
@@ -15722,6 +16463,7 @@ mod tests {
                         created_at: "2026-12-26T09:01:00Z".to_string(),
                         edited_at: None,
                         deleted_at: None,
+                        reactions: Vec::new(),
                     },
                 ],
                 next_cursor: None,
@@ -17044,6 +17786,7 @@ mod join_latency_tests {
             created_at: "2026-12-26T10:01:00Z".to_string(),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         };
         assert!(!session.apply_sse_event(&DecodedSseEvent::MessageCreated {
             id: 5,
@@ -17191,6 +17934,7 @@ mod join_latency_tests {
             created_at: "2026-12-26T10:00:00Z".to_string(),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         };
 
         // Self-mention does not increment badge or notify.
@@ -17296,6 +18040,7 @@ mod join_latency_tests {
                 created_at: "2026-12-26T10:00:00Z".to_string(),
                 edited_at: None,
                 deleted_at: None,
+                reactions: Vec::new(),
             };
             session.upsert_direct_message("maya", &dto, true);
             session.upsert_direct_message("maya", &dto, true);
@@ -17579,6 +18324,7 @@ mod join_latency_tests {
                 created_at: "2026-12-26T08:59:00Z".to_string(),
                 edited_at: None,
                 deleted_at: None,
+                reactions: Vec::new(),
             },
             false,
         );
@@ -17645,6 +18391,7 @@ mod join_latency_tests {
                 created_at: "2026-12-26T09:00:01Z".to_string(),
                 edited_at: None,
                 deleted_at: None,
+                reactions: Vec::new(),
             },
         }));
         assert!(session
@@ -18142,6 +18889,7 @@ mod message_edit_tests {
             created_at: "2026-12-27T01:00:00Z".to_string(),
             edited_at: Some("2026-12-27T01:05:00Z".to_string()),
             deleted_at: Some("2026-12-27T01:10:00Z".to_string()),
+            reactions: Vec::new(),
         };
         let core = dto.to_core_chat_message();
         assert_eq!(core.edited_at.as_deref(), Some("2026-12-27T01:05:00Z"));
@@ -18389,6 +19137,7 @@ mod message_edit_tests {
             created_at: "2026-12-27T01:00:00Z".to_string(),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         };
         assert!(state.upsert_server_message("ch-1", &pub_dto, false));
 
@@ -18466,6 +19215,7 @@ mod message_edit_tests {
             created_at: "2026-12-27T01:00:00Z".to_string(),
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         };
         let dm2 = MessageDto {
             id: "dm-2".to_string(),
@@ -18541,6 +19291,887 @@ mod message_edit_tests {
         );
         assert!(!state.direct_messages_by_peer.contains_key("eve"));
         assert!(!state.direct_messages_by_peer.contains_key("mallory"));
+    }
+
+    #[test]
+    fn api_reactions_and_delete_enforce_contract_percent_encoding_and_no_store() {
+        let reaction_body = r#"{
+            "message_id": "m-1",
+            "scope": "channel",
+            "channel_id": "ch/1",
+            "emoji": "👍",
+            "count": 2,
+            "action": "added",
+            "changed": true,
+            "reactions": [
+                { "emoji": "👍", "count": 2, "reacted_by_me": true }
+            ]
+        }"#;
+        let reaction_transport = Arc::new(EditMockTransport::new(HttpResponse {
+            status: 200,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: reaction_body.as_bytes().to_vec(),
+        }));
+        let reaction_client =
+            MumboApiClient::with_transport("http://127.0.0.1:8080", reaction_transport.clone())
+                .unwrap();
+
+        // Channel PUT + DELETE percent-encode UTF-8 emoji bytes.
+        let put_res = reaction_client
+            .set_channel_message_reaction("jwt-secret", "ch/1", "m-1", "👍", true)
+            .unwrap();
+        assert_eq!(put_res.reactions.len(), 1);
+        assert_eq!(put_res.reactions[0].count, 2);
+        let del_res = reaction_client
+            .set_channel_message_reaction("jwt-secret", "ch/1", "m-1", "👍", false)
+            .unwrap();
+        assert_eq!(del_res.message_id, "m-1");
+
+        let reqs = reaction_transport.take_requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "PUT");
+        assert!(reqs[0]
+            .url
+            .ends_with("/api/v1/channels/ch%2F1/messages/m-1/reactions/%F0%9F%91%8D"));
+        assert_eq!(reqs[1].method, "DELETE");
+        assert!(reqs[1]
+            .url
+            .ends_with("/api/v1/channels/ch%2F1/messages/m-1/reactions/%F0%9F%91%8D"));
+
+        // DM reaction sends Cache-Control: no-store.
+        let _ = reaction_client
+            .set_direct_message_reaction("jwt-secret", "bob", "dm-1", "👍", true)
+            .unwrap();
+        let dm_reqs = reaction_transport.take_requests();
+        assert_eq!(dm_reqs.len(), 1);
+        assert_eq!(dm_reqs[0].method, "PUT");
+        assert!(dm_reqs[0]
+            .url
+            .ends_with("/api/v1/direct-messages/bob/messages/dm-1/reactions/%F0%9F%91%8D"));
+        assert!(dm_reqs[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("Cache-Control") && v == "no-store"));
+
+        // Empty or oversized emoji rejected client-side without network call.
+        assert!(matches!(
+            reaction_client.set_channel_message_reaction("jwt-secret", "ch-1", "m-1", "   ", true),
+            Err(ApiError::InvalidArgument(_))
+        ));
+        let oversized = "👍".repeat(17); // 68 bytes > MAX_REACTION_EMOJI_BYTES (64)
+        assert!(matches!(
+            reaction_client.set_direct_message_reaction(
+                "jwt-secret",
+                "bob",
+                "dm-1",
+                &oversized,
+                true
+            ),
+            Err(ApiError::InvalidArgument(_))
+        ));
+        assert!(reaction_transport.take_requests().is_empty());
+
+        // Channel & DM DELETE endpoints.
+        let delete_body = r#"{
+            "message": {
+                "id": "m-1",
+                "seq": 5,
+                "client_msg_id": "c-1",
+                "scope": "channel",
+                "channel_id": "ch-1",
+                "sender_identity": "alice",
+                "sender_display_name": "Alice",
+                "body": "",
+                "format": "plain",
+                "attachment_ids": [],
+                "created_at": "2026-12-27T01:00:00Z",
+                "deleted_at": "2026-12-27T01:09:00Z"
+            },
+            "deleted": true,
+            "already_deleted": false
+        }"#;
+        let del_transport = Arc::new(EditMockTransport::new(HttpResponse {
+            status: 200,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: delete_body.as_bytes().to_vec(),
+        }));
+        let del_client =
+            MumboApiClient::with_transport("http://127.0.0.1:8080", del_transport.clone()).unwrap();
+        let ch_del = del_client
+            .delete_channel_message("jwt-secret", "ch-1", "m-1")
+            .unwrap();
+        assert!(ch_del.message.deleted_at.is_some());
+        let _ = del_client
+            .delete_direct_message("jwt-secret", "bob", "dm-1")
+            .unwrap();
+        let del_reqs = del_transport.take_requests();
+        assert_eq!(del_reqs.len(), 2);
+        assert_eq!(del_reqs[0].method, "DELETE");
+        assert!(del_reqs[0]
+            .url
+            .ends_with("/api/v1/channels/ch-1/messages/m-1"));
+        assert_eq!(del_reqs[1].method, "DELETE");
+        assert!(del_reqs[1]
+            .url
+            .ends_with("/api/v1/direct-messages/bob/messages/dm-1"));
+        assert!(del_reqs[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("Cache-Control") && v == "no-store"));
+    }
+
+    #[test]
+    fn sse_decode_and_cursor_guard_for_reactions_and_deletes() {
+        use crate::api::{
+            SSE_EVENT_DIRECT_MESSAGE_DELETED, SSE_EVENT_MESSAGE_DELETED,
+            SSE_EVENT_MESSAGE_REACTIONS_UPDATED,
+        };
+
+        // Public channel reaction event advances cursor and falls back to top-level channel_id.
+        let ch_rx_frame = SseFrame {
+            id: Some("50".to_string()),
+            event: Some(SSE_EVENT_MESSAGE_REACTIONS_UPDATED.to_string()),
+            data: serde_json::json!({
+                "id": 50,
+                "type": SSE_EVENT_MESSAGE_REACTIONS_UPDATED,
+                "channel_id": "ch-1",
+                "reaction": {
+                    "message_id": "m-1",
+                    "scope": "channel",
+                    "emoji": "👍",
+                    "count": 2,
+                    "action": "added",
+                    "actor": "bob",
+                    "updated_at": "2026-12-27T01:05:00Z"
+                }
+            })
+            .to_string(),
+        };
+        let decoded_ch_rx = decode_sse_frame(&ch_rx_frame).expect("decode channel reaction");
+        assert!(should_advance_public_event_id(&decoded_ch_rx));
+        match &decoded_ch_rx {
+            DecodedSseEvent::MessageReactionsUpdated { id: 50, reaction } => {
+                assert_eq!(reaction.channel_id.as_deref(), Some("ch-1"));
+            }
+            other => panic!("expected MessageReactionsUpdated, got {other:?}"),
+        }
+
+        // Ephemeral direct reaction event (id == 0) NEVER advances cursor.
+        let dm_rx_raw = format!(
+            "id: 99\nevent: {SSE_EVENT_MESSAGE_REACTIONS_UPDATED}\ndata: {}\n\n",
+            serde_json::json!({
+                "id": 0,
+                "type": SSE_EVENT_MESSAGE_REACTIONS_UPDATED,
+                "reaction": {
+                    "message_id": "dm-1",
+                    "scope": "direct",
+                    "peer_identity": "alice",
+                    "emoji": "❤️",
+                    "count": 1,
+                    "action": "added",
+                    "actor": "bob",
+                    "updated_at": "2026-12-27T01:06:00Z"
+                }
+            })
+        );
+        let dm_del_raw = format!(
+            "id: 100\nevent: {SSE_EVENT_DIRECT_MESSAGE_DELETED}\ndata: {}\n\n",
+            serde_json::json!({
+                "id": 100,
+                "timestamp": "2026-12-27T01:10:00Z",
+                "type": SSE_EVENT_DIRECT_MESSAGE_DELETED,
+                "identity": "bob",
+                "message": {
+                    "id": "dm-1",
+                    "seq": 1,
+                    "client_msg_id": "cdm-1",
+                    "scope": "direct",
+                    "sender_identity": "bob",
+                    "recipient_identity": "alice",
+                    "body": "",
+                    "format": "plain",
+                    "created_at": "2026-12-27T01:00:00Z",
+                    "deleted_at": "2026-12-27T01:10:00Z"
+                }
+            })
+        );
+        let pub_del_raw = format!(
+            "id: 51\nevent: {SSE_EVENT_MESSAGE_DELETED}\ndata: {}\n\n",
+            serde_json::json!({
+                "id": 51,
+                "type": SSE_EVENT_MESSAGE_DELETED,
+                "channel_id": "ch-1",
+                "message": {
+                    "id": "m-1",
+                    "seq": 1,
+                    "client_msg_id": "c-1",
+                    "scope": "channel",
+                    "channel_id": "ch-1",
+                    "sender_identity": "alice",
+                    "body": "",
+                    "format": "plain",
+                    "created_at": "2026-12-27T01:00:00Z",
+                    "deleted_at": "2026-12-27T01:10:00Z"
+                }
+            })
+        );
+        let stream_bytes = format!("{pub_del_raw}{dm_rx_raw}{dm_del_raw}");
+        let mut reader =
+            SseEventReader::from_reader(Box::new(Cursor::new(stream_bytes.into_bytes())), None);
+        let ev1 = reader.next_event().unwrap().unwrap();
+        assert!(matches!(
+            ev1,
+            DecodedSseEvent::MessageDeleted { id: 51, .. }
+        ));
+        assert_eq!(reader.last_event_id(), Some("51"));
+        let ev2 = reader.next_event().unwrap().unwrap();
+        assert!(matches!(
+            ev2,
+            DecodedSseEvent::MessageReactionsUpdated { id: 0, .. }
+        ));
+        assert_eq!(reader.last_event_id(), Some("51"));
+        let ev3 = reader.next_event().unwrap().unwrap();
+        assert!(matches!(ev3, DecodedSseEvent::DirectMessageDeleted { .. }));
+        assert_eq!(reader.last_event_id(), Some("51"));
+    }
+
+    #[test]
+    fn state_reactions_and_delete_optimistic_rollback_and_dm_isolation() {
+        use crate::api::{MessageReactionsUpdatedPayload, ReactionSummary};
+
+        let mut state = connected_state("alice");
+        let img_dto = MessageDto {
+            id: "m-img".to_string(),
+            seq: 1,
+            client_msg_id: "c-img".to_string(),
+            scope: WireMessageScope::Channel,
+            channel_id: Some("ch-1".to_string()),
+            sender_identity: "bob".to_string(),
+            sender_display_name: "Bob".to_string(),
+            recipient_identity: None,
+            body: String::new(),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: vec!["att_0123456789abcdef0123456789abcdef".to_string()],
+            mention_identities: Vec::new(),
+            mention_all: false,
+            created_at: "2026-12-27T01:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
+            reactions: Vec::new(),
+        };
+        assert!(state.upsert_server_message("ch-1", &img_dto, false));
+
+        // Optimistic toggle on image-only message -> add -> rollback -> re-add -> confirm.
+        let mut1 = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-img", "👍")
+            .expect("optimistic add");
+        assert!(mut1.adding);
+        assert_eq!(state.messages_by_channel["ch-1"][0].reactions.len(), 1);
+        assert!(state.messages_by_channel["ch-1"][0].reactions[0].reacted_by_me);
+        assert!(state.rollback_local_reaction(&mut1));
+        assert!(state.messages_by_channel["ch-1"][0].reactions.is_empty());
+
+        let mut2 = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-img", "👍")
+            .expect("optimistic add 2");
+        assert!(mut2.adding);
+        assert!(!state.confirm_local_reaction(
+            &mut2,
+            vec![ReactionSummary {
+                emoji: "👍".to_string(),
+                count: 1,
+                reacted_by_me: true,
+            }],
+        )); // identical to optimistic state
+
+        // Concurrent two-emoji toggles: failing or confirming an earlier emoji NEVER clobbers the newer emoji!
+        let mut_heart = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-img", "❤️")
+            .expect("optimistic heart");
+        let mut_fire = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-img", "🔥")
+            .expect("optimistic fire");
+        assert_eq!(state.messages_by_channel["ch-1"][0].reactions.len(), 3);
+        // Earlier `heart` confirm arrives while `fire` is still in flight -> only reconciles `❤️`, preserves `🔥`.
+        assert!(state.confirm_local_reaction(
+            &mut_heart,
+            vec![
+                ReactionSummary {
+                    emoji: "👍".to_string(),
+                    count: 1,
+                    reacted_by_me: true,
+                },
+                ReactionSummary {
+                    emoji: "❤️".to_string(),
+                    count: 2,
+                    reacted_by_me: true,
+                },
+            ],
+        ));
+        assert_eq!(
+            state.messages_by_channel["ch-1"][0]
+                .reactions
+                .iter()
+                .find(|r| r.emoji == "❤️")
+                .map(|r| r.count),
+            Some(2)
+        );
+        assert!(state.messages_by_channel["ch-1"][0]
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "🔥"));
+        // `fire` fails -> single-emoji rollback removes ONLY `🔥`, preserving `👍` and `❤️` (count 2).
+        assert!(state.rollback_local_reaction(&mut_fire));
+        assert!(!state.messages_by_channel["ch-1"][0]
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "🔥"));
+        assert_eq!(
+            state.messages_by_channel["ch-1"][0]
+                .reactions
+                .iter()
+                .find(|r| r.emoji == "❤️")
+                .map(|r| r.count),
+            Some(2)
+        );
+
+        // Out-of-order same-emoji responses: rapid remove then re-add ignores stale earlier confirm/rollback.
+        let mut_rm_thumb = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-img", "👍")
+            .expect("remove thumb");
+        assert!(!mut_rm_thumb.adding);
+        let mut_readd_thumb = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-img", "👍")
+            .expect("re-add thumb");
+        assert!(mut_readd_thumb.adding);
+        assert!(!state.confirm_local_reaction(&mut_rm_thumb, vec![])); // stale ignored!
+        assert!(!state.rollback_local_reaction(&mut_rm_thumb)); // stale rollback ignored!
+        assert!(state.messages_by_channel["ch-1"][0]
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "👍" && r.reacted_by_me));
+
+        // Another user reacts with the same emoji via SSE: count increments while viewer's `reacted_by_me` stays true.
+        assert!(
+            state.apply_sse_event(&DecodedSseEvent::MessageReactionsUpdated {
+                id: 70,
+                reaction: MessageReactionsUpdatedPayload {
+                    message_id: "m-img".to_string(),
+                    scope: "channel".to_string(),
+                    channel_id: Some("ch-1".to_string()),
+                    peer_identity: None,
+                    emoji: "👍".to_string(),
+                    count: 2,
+                    action: "added".to_string(),
+                    actor: "bob".to_string(),
+                    updated_at: "2026-12-27T01:07:00Z".to_string(),
+                },
+            })
+        );
+        let rx = state.messages_by_channel["ch-1"][0]
+            .reactions
+            .iter()
+            .find(|r| r.emoji == "👍")
+            .unwrap();
+        assert_eq!(rx.count, 2);
+        assert!(rx.reacted_by_me);
+
+        // Channel delete authorization strictly uses per-channel `my_permissions.manage_messages`
+        // (NOT `can_moderate_participants`).
+        state.set_moderator_move_context(true, None);
+        assert!(!state.channel_can_manage_messages("ch-1"));
+        assert!(!state.snapshot().channel_can_manage_messages("ch-1"));
+        assert!(state.begin_local_delete(false, "ch-1", "m-img").is_none());
+
+        state.apply_channels(vec![mumbo_core::Channel {
+            id: "ch-1".to_string(),
+            parent_id: None,
+            name: "General".to_string(),
+            room_name: "mumbo-ch-1".to_string(),
+            description: String::new(),
+            max_users: 0,
+            position: 0,
+            temporary: false,
+            has_password: false,
+            allow_screen_share: false,
+            allow_video: false,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            my_permissions: Some(mumbo_core::EffectivePermissions {
+                traverse: true,
+                enter: true,
+                speak: true,
+                text_message: true,
+                screen_share: false,
+                screen_share_audio: false,
+                camera: false,
+                write_acl: false,
+                manage_messages: true,
+                create_invite: false,
+            }),
+        }]);
+        assert!(state.channel_can_manage_messages("ch-1"));
+        assert!(state.snapshot().channel_can_manage_messages("ch-1"));
+
+        let snap = state
+            .begin_local_delete(false, "ch-1", "m-img")
+            .expect("channel manage_messages delete succeeds");
+        assert_eq!(
+            state.messages_by_channel["ch-1"][0].deleted_at.as_deref(),
+            Some("pending")
+        );
+        assert!(state.messages_by_channel["ch-1"][0]
+            .attachment_ids
+            .is_empty());
+        assert!(state.messages_by_channel["ch-1"][0].reactions.is_empty());
+        // Reaction rollback while message is deleted NEVER resurrects reactions onto tombstone.
+        assert!(!state.rollback_local_reaction(&mut_readd_thumb));
+        assert!(state.messages_by_channel["ch-1"][0].reactions.is_empty());
+        // Rollback succeeds while `deleted_at == Some("pending")`.
+        assert!(state.rollback_local_delete(snap));
+        assert!(state.messages_by_channel["ch-1"][0].deleted_at.is_none());
+        assert_eq!(
+            state.messages_by_channel["ch-1"][0].attachment_ids,
+            vec!["att_0123456789abcdef0123456789abcdef".to_string()]
+        );
+
+        // Once SSE confirms a real RFC3339 `deleted_at`, a late `rollback_local_delete` MUST NOT resurrect!
+        let snap2 = state
+            .begin_local_delete(false, "ch-1", "m-img")
+            .expect("second optimistic delete");
+        let mut sse_deleted_dto = img_dto.clone();
+        sse_deleted_dto.body.clear();
+        sse_deleted_dto.attachment_ids.clear();
+        sse_deleted_dto.deleted_at = Some("2026-12-27T01:15:00Z".to_string());
+        assert!(state.apply_sse_event(&DecodedSseEvent::MessageDeleted {
+            id: 71,
+            channel_id: "ch-1".to_string(),
+            message: sse_deleted_dto,
+        }));
+        assert_eq!(
+            state.messages_by_channel["ch-1"][0].deleted_at.as_deref(),
+            Some("2026-12-27T01:15:00Z")
+        );
+        assert!(!state.rollback_local_delete(snap2));
+        assert_eq!(
+            state.messages_by_channel["ch-1"][0].deleted_at.as_deref(),
+            Some("2026-12-27T01:15:00Z")
+        );
+        assert!(state.messages_by_channel["ch-1"][0]
+            .attachment_ids
+            .is_empty());
+
+        // DM reaction & delete isolation: even with channel `manage_messages`, alice cannot delete bob's DM.
+        let dm_bob = MessageDto {
+            id: "dm-img".to_string(),
+            seq: 1,
+            client_msg_id: "cdm-img".to_string(),
+            scope: WireMessageScope::Direct,
+            channel_id: None,
+            sender_identity: "bob".to_string(),
+            sender_display_name: "Bob".to_string(),
+            recipient_identity: Some("alice".to_string()),
+            body: String::new(),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: vec!["att_fedcba9876543210fedcba9876543210".to_string()],
+            mention_identities: Vec::new(),
+            mention_all: false,
+            created_at: "2026-12-27T01:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
+            reactions: Vec::new(),
+        };
+        assert!(state.upsert_direct_message("bob", &dm_bob, false));
+        assert!(state.begin_local_delete(true, "bob", "dm-img").is_none());
+
+        // DM SSE reaction from bob targeting alice updates bob's DM thread; third-party DM reaction rejected.
+        assert!(
+            state.apply_sse_event(&DecodedSseEvent::MessageReactionsUpdated {
+                id: 0,
+                reaction: MessageReactionsUpdatedPayload {
+                    message_id: "dm-img".to_string(),
+                    scope: "direct".to_string(),
+                    channel_id: None,
+                    peer_identity: Some("alice".to_string()),
+                    emoji: "🔥".to_string(),
+                    count: 1,
+                    action: "added".to_string(),
+                    actor: "bob".to_string(),
+                    updated_at: "2026-12-27T01:08:00Z".to_string(),
+                },
+            })
+        );
+        assert_eq!(state.direct_messages_by_peer["bob"][0].reactions.len(), 1);
+        assert!(!state.direct_messages_by_peer["bob"][0].reactions[0].reacted_by_me);
+
+        // Foreign DM reaction is fail-closed rejected.
+        assert!(
+            !state.apply_sse_event(&DecodedSseEvent::MessageReactionsUpdated {
+                id: 0,
+                reaction: MessageReactionsUpdatedPayload {
+                    message_id: "dm-img".to_string(),
+                    scope: "direct".to_string(),
+                    channel_id: None,
+                    peer_identity: Some("mallory".to_string()),
+                    emoji: "🔥".to_string(),
+                    count: 9,
+                    action: "added".to_string(),
+                    actor: "eve".to_string(),
+                    updated_at: "2026-12-27T01:08:01Z".to_string(),
+                },
+            })
+        );
+        assert_eq!(
+            state.direct_messages_by_peer["bob"][0].reactions[0].count,
+            1
+        );
+    }
+
+    #[test]
+    fn reaction_concurrency_later_emoji_interleaved_sse_and_double_click_baseline() {
+        use crate::api::{MessageReactionsUpdatedPayload, ReactionSummary};
+
+        let mut state = connected_state("alice");
+        let dto = MessageDto {
+            id: "m-race".to_string(),
+            seq: 1,
+            client_msg_id: "c-race".to_string(),
+            scope: WireMessageScope::Channel,
+            channel_id: Some("ch-1".to_string()),
+            sender_identity: "bob".to_string(),
+            sender_display_name: "Bob".to_string(),
+            recipient_identity: None,
+            body: "hello".to_string(),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: Vec::new(),
+            mention_identities: Vec::new(),
+            mention_all: false,
+            created_at: "2026-12-27T01:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
+            reactions: Vec::new(),
+        };
+        assert!(state.upsert_server_message("ch-1", &dto, false));
+
+        // 1. Concurrent different emojis (`❤️` seq=1, `🔥` seq=2): later-sent `🔥` returns FIRST
+        //    with server payload `[🔥]` (server hasn't processed `❤️` yet) -> `❤️` MUST remain intact!
+        let mut_heart = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-race", "❤️")
+            .expect("toggle heart");
+        let mut_fire = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-race", "🔥")
+            .expect("toggle fire");
+        let _ = state.confirm_local_reaction(
+            &mut_fire,
+            vec![ReactionSummary {
+                emoji: "🔥".to_string(),
+                count: 1,
+                reacted_by_me: true,
+            }],
+        );
+        assert!(state.messages_by_channel["ch-1"][0]
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "❤️" && r.reacted_by_me));
+        assert!(state.messages_by_channel["ch-1"][0]
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "🔥" && r.reacted_by_me));
+        let _ = state.confirm_local_reaction(
+            &mut_heart,
+            vec![
+                ReactionSummary {
+                    emoji: "🔥".to_string(),
+                    count: 1,
+                    reacted_by_me: true,
+                },
+                ReactionSummary {
+                    emoji: "❤️".to_string(),
+                    count: 1,
+                    reacted_by_me: true,
+                },
+            ],
+        );
+        assert_eq!(state.messages_by_channel["ch-1"][0].reactions.len(), 2);
+
+        // 2. Interleaved SSE reaction from another user (`🎉`) arrives while our single `👍` toggle
+        //    is in flight; `👍`'s HTTP response `[👍]` MUST NOT wipe Bob's `🎉`!
+        let mut_thumb = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-race", "👍")
+            .expect("toggle thumb");
+        assert!(
+            state.apply_sse_event(&DecodedSseEvent::MessageReactionsUpdated {
+                id: 80,
+                reaction: MessageReactionsUpdatedPayload {
+                    message_id: "m-race".to_string(),
+                    scope: "channel".to_string(),
+                    channel_id: Some("ch-1".to_string()),
+                    peer_identity: None,
+                    emoji: "🎉".to_string(),
+                    count: 1,
+                    action: "added".to_string(),
+                    actor: "bob".to_string(),
+                    updated_at: "2026-12-27T01:05:00Z".to_string(),
+                },
+            })
+        );
+        let _ = state.confirm_local_reaction(
+            &mut_thumb,
+            vec![ReactionSummary {
+                emoji: "👍".to_string(),
+                count: 1,
+                reacted_by_me: true,
+            }],
+        );
+        assert!(state.messages_by_channel["ch-1"][0]
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "🎉" && r.count == 1 && !r.reacted_by_me));
+        assert!(state.messages_by_channel["ch-1"][0]
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "👍" && r.count == 1 && r.reacted_by_me));
+
+        // 3a. Rapid double-click on absent emoji (`😮`: add seq=1, remove seq=2), BOTH fail ->
+        //     must restore baseline `false` (no ghost reaction!).
+        let dc_add = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-race", "😮")
+            .expect("double-click add");
+        let dc_rm = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-race", "😮")
+            .expect("double-click remove");
+        assert!(!state.rollback_local_reaction(&dc_add));
+        assert!(!state.rollback_local_reaction(&dc_rm));
+        assert!(!state.messages_by_channel["ch-1"][0]
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "😮"));
+
+        // 3b. Rapid double-click on EXISTING reaction (`👍`: remove seq=1, re-add seq=2), BOTH fail ->
+        //     must preserve baseline `true` (never delete real reaction!).
+        let ex_rm = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-race", "👍")
+            .expect("existing remove");
+        let ex_readd = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-race", "👍")
+            .expect("existing readd");
+        assert!(!state.rollback_local_reaction(&ex_rm));
+        assert!(!state.rollback_local_reaction(&ex_readd));
+        assert!(state.messages_by_channel["ch-1"][0]
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "👍" && r.count == 1 && r.reacted_by_me));
+
+        // 3c. Rapid double-click on absent emoji (`😢`: add seq=1 succeeds, remove seq=2 fails) ->
+        //     earlier confirm advances baseline to `true`, so failing `seq=2` restores `[😢(1, true)]`.
+        let mixed_add = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-race", "😢")
+            .expect("mixed add");
+        let mixed_rm = state
+            .begin_local_reaction_toggle(false, "ch-1", "m-race", "😢")
+            .expect("mixed rm");
+        assert!(!state.confirm_local_reaction(
+            &mixed_add,
+            vec![ReactionSummary {
+                emoji: "😢".to_string(),
+                count: 1,
+                reacted_by_me: true,
+            }],
+        ));
+        assert!(state.rollback_local_reaction(&mixed_rm));
+        assert!(state.messages_by_channel["ch-1"][0]
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "😢" && r.count == 1 && r.reacted_by_me));
+    }
+
+    #[test]
+    fn sse_edit_preserves_reactions_and_confirmed_tombstone_is_monotonic() {
+        use crate::api::ReactionSummary;
+
+        let mut state = connected_state("alice");
+        let initial_ch = MessageDto {
+            id: "m-edit-rx".to_string(),
+            seq: 1,
+            client_msg_id: "c-edit-rx".to_string(),
+            scope: WireMessageScope::Channel,
+            channel_id: Some("ch-1".to_string()),
+            sender_identity: "bob".to_string(),
+            sender_display_name: "Bob".to_string(),
+            recipient_identity: None,
+            body: "before edit".to_string(),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: vec!["att_0123456789abcdef0123456789abcdef".to_string()],
+            mention_identities: vec!["alice".to_string()],
+            mention_all: false,
+            created_at: "2026-12-27T01:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
+            reactions: vec![ReactionSummary {
+                emoji: "👍".to_string(),
+                count: 3,
+                reacted_by_me: true,
+            }],
+        };
+        assert!(state.upsert_server_message("ch-1", &initial_ch, false));
+
+        // Channel SSE `MessageUpdated` carries empty `reactions` (Go server omits Reactions on broadcast) ->
+        // body & edited_at update while existing `👍(3, true)` MUST be preserved!
+        let mut sse_edited_ch = initial_ch.clone();
+        sse_edited_ch.body = "after edit".to_string();
+        sse_edited_ch.edited_at = Some("2026-12-27T01:05:00Z".to_string());
+        sse_edited_ch.reactions = Vec::new();
+        assert!(state.apply_sse_event(&DecodedSseEvent::MessageUpdated {
+            id: 90,
+            channel_id: "ch-1".to_string(),
+            message: sse_edited_ch.clone(),
+        }));
+        assert_eq!(state.messages_by_channel["ch-1"][0].body, "after edit");
+        assert_eq!(
+            state.messages_by_channel["ch-1"][0].reactions,
+            initial_ch.reactions
+        );
+
+        // Channel SSE `MessageDeleted` tombstones message and clears reactions, body, attachments, edited_at.
+        let mut sse_deleted_ch = initial_ch.clone();
+        sse_deleted_ch.body.clear();
+        sse_deleted_ch.attachment_ids.clear();
+        sse_deleted_ch.mention_identities.clear();
+        sse_deleted_ch.edited_at = None;
+        sse_deleted_ch.deleted_at = Some("2026-12-27T01:10:00Z".to_string());
+        sse_deleted_ch.reactions = Vec::new();
+        assert!(state.apply_sse_event(&DecodedSseEvent::MessageDeleted {
+            id: 91,
+            channel_id: "ch-1".to_string(),
+            message: sse_deleted_ch,
+        }));
+        assert_eq!(
+            state.messages_by_channel["ch-1"][0].deleted_at.as_deref(),
+            Some("2026-12-27T01:10:00Z")
+        );
+        assert!(state.messages_by_channel["ch-1"][0].reactions.is_empty());
+
+        // Stale/replayed non-delete SSE `MessageUpdated` and `MessageCreated` MUST NOT resurrect tombstone!
+        assert!(!state.apply_sse_event(&DecodedSseEvent::MessageUpdated {
+            id: 92,
+            channel_id: "ch-1".to_string(),
+            message: sse_edited_ch,
+        }));
+        assert!(!state.apply_sse_event(&DecodedSseEvent::MessageCreated {
+            id: 93,
+            channel_id: "ch-1".to_string(),
+            message: initial_ch,
+        }));
+        let tomb_ch = &state.messages_by_channel["ch-1"][0];
+        assert_eq!(tomb_ch.deleted_at.as_deref(), Some("2026-12-27T01:10:00Z"));
+        assert!(tomb_ch.body.is_empty());
+        assert!(tomb_ch.attachment_ids.is_empty());
+        assert!(tomb_ch.mention_identities.is_empty());
+        assert!(tomb_ch.edited_at.is_none());
+        assert!(tomb_ch.reactions.is_empty());
+
+        // Same invariants for Direct Messages: SSE `DirectMessageUpdated` preserves reactions,
+        // `DirectMessageDeleted` clears them, and stale `DirectMessageUpdated` never resurrects tombstone.
+        let initial_dm = MessageDto {
+            id: "dm-edit-rx".to_string(),
+            seq: 1,
+            client_msg_id: "cdm-edit-rx".to_string(),
+            scope: WireMessageScope::Direct,
+            channel_id: None,
+            sender_identity: "bob".to_string(),
+            sender_display_name: "Bob".to_string(),
+            recipient_identity: Some("alice".to_string()),
+            body: "dm before".to_string(),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+            tree_root_id: None,
+            attachment_ids: vec!["att_fedcba9876543210fedcba9876543210".to_string()],
+            mention_identities: Vec::new(),
+            mention_all: false,
+            created_at: "2026-12-27T01:00:00Z".to_string(),
+            edited_at: None,
+            deleted_at: None,
+            reactions: vec![ReactionSummary {
+                emoji: "❤️".to_string(),
+                count: 2,
+                reacted_by_me: true,
+            }],
+        };
+        assert!(state.upsert_direct_message("bob", &initial_dm, false));
+
+        let mut dm_edited_core = initial_dm.to_core_chat_message();
+        dm_edited_core.body = "dm after".to_string();
+        dm_edited_core.edited_at = Some("2026-12-27T01:05:00Z".to_string());
+        dm_edited_core.reactions = Vec::new();
+        assert!(
+            state.apply_sse_event(&DecodedSseEvent::DirectMessageUpdated {
+                event: crate::api::DirectMessageUpdatedEvent {
+                    id: 0,
+                    timestamp: "2026-12-27T01:05:00Z".to_string(),
+                    event_type: SSE_EVENT_DIRECT_MESSAGE_UPDATED.to_string(),
+                    identity: "bob".to_string(),
+                    message: dm_edited_core.clone(),
+                },
+            })
+        );
+        assert_eq!(state.direct_messages_by_peer["bob"][0].body, "dm after");
+        assert_eq!(
+            state.direct_messages_by_peer["bob"][0].reactions,
+            initial_dm.reactions
+        );
+
+        let mut dm_deleted_core = initial_dm.to_core_chat_message();
+        dm_deleted_core.body.clear();
+        dm_deleted_core.attachment_ids.clear();
+        dm_deleted_core.edited_at = None;
+        dm_deleted_core.deleted_at = Some("2026-12-27T01:12:00Z".to_string());
+        dm_deleted_core.reactions = Vec::new();
+        assert!(
+            state.apply_sse_event(&DecodedSseEvent::DirectMessageDeleted {
+                event: crate::api::DirectMessageUpdatedEvent {
+                    id: 0,
+                    timestamp: "2026-12-27T01:12:00Z".to_string(),
+                    event_type: crate::api::SSE_EVENT_DIRECT_MESSAGE_DELETED.to_string(),
+                    identity: "bob".to_string(),
+                    message: dm_deleted_core,
+                },
+            })
+        );
+        assert_eq!(
+            state.direct_messages_by_peer["bob"][0]
+                .deleted_at
+                .as_deref(),
+            Some("2026-12-27T01:12:00Z")
+        );
+        assert!(state.direct_messages_by_peer["bob"][0].reactions.is_empty());
+
+        // Stale non-delete DM edit MUST NOT resurrect tombstone.
+        assert!(
+            !state.apply_sse_event(&DecodedSseEvent::DirectMessageUpdated {
+                event: crate::api::DirectMessageUpdatedEvent {
+                    id: 0,
+                    timestamp: "2026-12-27T01:13:00Z".to_string(),
+                    event_type: SSE_EVENT_DIRECT_MESSAGE_UPDATED.to_string(),
+                    identity: "bob".to_string(),
+                    message: dm_edited_core,
+                },
+            })
+        );
+        let tomb_dm = &state.direct_messages_by_peer["bob"][0];
+        assert_eq!(tomb_dm.deleted_at.as_deref(), Some("2026-12-27T01:12:00Z"));
+        assert!(tomb_dm.body.is_empty());
+        assert!(tomb_dm.attachment_ids.is_empty());
+        assert!(tomb_dm.edited_at.is_none());
+        assert!(tomb_dm.reactions.is_empty());
     }
 
     #[test]

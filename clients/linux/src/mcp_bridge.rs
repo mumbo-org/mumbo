@@ -320,6 +320,7 @@ mod tests {
             admin_media_nodes: Vec::new(),
             can_edit_media_nodes: false,
             channel_move_permissions: HashMap::new(),
+            channel_manage_messages_permissions: HashMap::new(),
             participant_avatar_urls: HashMap::new(),
             can_moderate_participants: false,
             search_query: String::new(),
@@ -544,8 +545,10 @@ mod tests {
             attachment_ids: Vec::new(),
             mention_identities: Vec::new(),
             mention_all: false,
+            reply_to_id: None,
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         }];
         session_snap.active_typers = vec![
             TypingUpdatedPayload {

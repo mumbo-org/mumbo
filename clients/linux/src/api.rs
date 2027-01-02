@@ -1550,8 +1550,22 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
         }
         SSE_EVENT_MESSAGE_REACTIONS_UPDATED => {
             let rx_val = payload.get("reaction")?;
-            let reaction: MessageReactionsUpdatedPayload =
+            let mut reaction: MessageReactionsUpdatedPayload =
                 serde_json::from_value(rx_val.clone()).ok()?;
+            if reaction
+                .channel_id
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty())
+            {
+                if let Some(top_ch) = payload
+                    .get("channel_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    reaction.channel_id = Some(top_ch.to_string());
+                }
+            }
             if reaction.message_id.trim().is_empty()
                 || reaction.emoji.trim().is_empty()
                 || reaction.actor.trim().is_empty()

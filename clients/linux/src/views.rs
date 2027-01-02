@@ -17570,6 +17570,9 @@ fn install_blank_area_blur<W: IsA<gtk::Widget>>(widget: &W, window: &adw::Applic
 
 fn set_scroll_to_bottom_visible(ctx: &Rc<UiContext>, visible: bool) {
     ctx.scroll_to_bottom_visible.set(visible);
+    ctx.widgets
+        .scroll_to_bottom_revealer
+        .set_can_target(visible);
     ctx.widgets.scroll_to_bottom_wrap.set_can_target(visible);
     if visible {
         ctx.widgets
@@ -20024,7 +20027,7 @@ fn wire_reader_receipt_button(
 
 fn close_active_message_context_popover(ctx: &Rc<UiContext>) {
     let prev = ctx.active_message_context_popover.borrow_mut().take();
-    if let Some(prev_pop) = prev.and_then(glib::WeakRef::upgrade) {
+    if let Some(prev_pop) = prev.as_ref().and_then(glib::WeakRef::upgrade) {
         prev_pop.popdown();
     }
 }
@@ -20080,12 +20083,15 @@ fn present_unified_message_context_menu(
 ) {
     close_active_message_context_popover(ctx);
 
-    let (local_identity, can_moderate) = {
+    let (local_identity, can_manage_messages) = {
         let snap = ctx.latest_snapshot.borrow();
-        (snap.local_identity.clone(), snap.can_moderate_participants)
+        (
+            snap.local_identity.clone(),
+            !msg.is_direct && snap.channel_can_manage_messages(&msg.channel_id),
+        )
     };
     let can_edit = can_edit_message(msg, local_identity.as_deref());
-    let can_delete = can_delete_message(msg, local_identity.as_deref(), can_moderate);
+    let can_delete = can_delete_message(msg, local_identity.as_deref(), can_manage_messages);
     let has_server_id = msg
         .server_id
         .as_deref()
@@ -20627,7 +20633,7 @@ fn trigger_toggle_message_reaction(ctx: &Rc<UiContext>, msg: ChannelMessage, emo
         return;
     }
 
-    let (adding, previous, client, token, epoch, scope_gen, server_key, identity, next_snap) =
+    let (mutation, client, token, epoch, scope_gen, server_key, identity, next_snap) =
         match ctx.session.lock() {
             Ok(mut guard) => {
                 let (Some(api_client), Some(bearer_token)) = (
@@ -20636,14 +20642,13 @@ fn trigger_toggle_message_reaction(ctx: &Rc<UiContext>, msg: ChannelMessage, emo
                 ) else {
                     return;
                 };
-                let Some((adding, previous)) =
+                let Some(mutation) =
                     guard.begin_local_reaction_toggle(is_dm, &target_id, &server_msg_id, &emoji)
                 else {
                     return;
                 };
                 (
-                    adding,
-                    previous,
+                    mutation,
                     api_client,
                     bearer_token,
                     guard.connection_epoch(),
@@ -20659,8 +20664,10 @@ fn trigger_toggle_message_reaction(ctx: &Rc<UiContext>, msg: ChannelMessage, emo
 
     let ctx_cb = Rc::clone(ctx);
     let session = Arc::clone(&ctx.session);
-    let target_worker = target_id.clone();
-    let msg_worker = server_msg_id.clone();
+    let target_worker = mutation.target_id.clone();
+    let msg_worker = mutation.message_id.clone();
+    let emoji_worker = mutation.emoji.clone();
+    let adding = mutation.adding;
     let token_worker = token.clone();
     spawn_to_main(
         move || {
@@ -20669,7 +20676,7 @@ fn trigger_toggle_message_reaction(ctx: &Rc<UiContext>, msg: ChannelMessage, emo
                     &token_worker,
                     &target_worker,
                     &msg_worker,
-                    &emoji,
+                    &emoji_worker,
                     adding,
                 )
             } else {
@@ -20677,7 +20684,7 @@ fn trigger_toggle_message_reaction(ctx: &Rc<UiContext>, msg: ChannelMessage, emo
                     &token_worker,
                     &target_worker,
                     &msg_worker,
-                    &emoji,
+                    &emoji_worker,
                     adding,
                 )
             }
@@ -20696,12 +20703,7 @@ fn trigger_toggle_message_reaction(ctx: &Rc<UiContext>, msg: ChannelMessage, emo
                         {
                             return;
                         }
-                        if guard.confirm_local_reaction(
-                            is_dm,
-                            &target_id,
-                            &server_msg_id,
-                            resp.reactions,
-                        ) {
+                        if guard.confirm_local_reaction(&mutation, resp.reactions) {
                             Some(guard.snapshot())
                         } else {
                             None
@@ -20726,13 +20728,11 @@ fn trigger_toggle_message_reaction(ctx: &Rc<UiContext>, msg: ChannelMessage, emo
                         {
                             return;
                         }
-                        let _ = guard.rollback_local_reaction(
-                            is_dm,
-                            &target_id,
-                            &server_msg_id,
-                            previous,
-                        );
-                        Some(guard.snapshot())
+                        if guard.rollback_local_reaction(&mutation) {
+                            Some(guard.snapshot())
+                        } else {
+                            None
+                        }
                     }
                     Err(_) => None,
                 };
@@ -20814,6 +20814,21 @@ fn execute_delete_message(ctx: &Rc<UiContext>, msg: ChannelMessage) {
     };
     if target_id.trim().is_empty() {
         return;
+    }
+
+    let is_deleting_edited =
+        ctx.editing_message.borrow().as_ref().is_some_and(|e| {
+            e.server_id.as_deref() == Some(server_msg_id.as_str()) || e.id == msg.id
+        });
+    if is_deleting_edited {
+        cancel_editing_message(ctx, false);
+    }
+    let is_deleting_replied =
+        ctx.replying_message.borrow().as_ref().is_some_and(|r| {
+            r.server_id.as_deref() == Some(server_msg_id.as_str()) || r.id == msg.id
+        });
+    if is_deleting_replied {
+        cancel_replying_message(ctx, false);
     }
 
     let (previous, client, token, epoch, scope_gen, server_key, identity, next_snap) =

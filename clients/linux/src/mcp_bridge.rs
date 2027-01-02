@@ -320,6 +320,7 @@ mod tests {
             admin_media_nodes: Vec::new(),
             can_edit_media_nodes: false,
             channel_move_permissions: HashMap::new(),
+            channel_manage_messages_permissions: HashMap::new(),
             participant_avatar_urls: HashMap::new(),
             can_moderate_participants: false,
             search_query: String::new(),
